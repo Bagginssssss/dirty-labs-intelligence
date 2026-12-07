@@ -12,7 +12,7 @@ export interface AccountSummary {
   total_orders: number
   aov: number | null
   account_cvr: number | null
-  ss_active_subscriptions: number
+  ss_active_subscriptions: number | null  // latest day with a value; NULL = none in range (INB-206 G5)
   ss_revenue: number
   ss_revenue_pct_of_total: number | null
   days_with_data: number

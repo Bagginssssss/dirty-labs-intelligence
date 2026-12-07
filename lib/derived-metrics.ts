@@ -29,6 +29,12 @@ function ratio(numerator: number, denominator: number): number | null {
 // Overlaps: the LATEST covering period wins (max report_date), decided PER RAIL
 // among rows with non-null data — a degenerate pull with null rails must never
 // zero a covered day. Null date_range_end → the row covers only its start day.
+//
+// INB-206 G5: when NO covering (asin, sku) group has a non-null balance — a fully-NULL pull
+// (2026-12-05), or a day nothing covers (before 2025-05-01) — activeSubscriptions is NULL, never 0.
+// A 0 here is a false "zero subscribers"; NULL is an honest gap. The per-SKU fallback above is
+// unchanged: a partially-NULL pull (2026-10-31) still resolves each NULLed SKU to its newest
+// covering window that HAS a value.
 
 export interface SnsPeriodRow {
   asin_id: string | null
@@ -40,7 +46,7 @@ export interface SnsPeriodRow {
 }
 
 export interface SnsDayValues {
-  activeSubscriptions: number
+  activeSubscriptions: number | null  // NULL = no covering window has a balance (INB-206 G5)
   ssRevenue: number
   rowsCovering: number
 }
@@ -74,11 +80,11 @@ export function resolveSnsForDay(rows: SnsPeriodRow[], date: string): SnsDayValu
         null,
       )
 
-  let activeSubscriptions = 0
+  let activeSubscriptions: number | null = null
   let ssRevenue = 0
   for (const list of groups.values()) {
     const stateWinner = latestWith(list, 'active_subscriptions')
-    if (stateWinner) activeSubscriptions += toNum(stateWinner.active_subscriptions)
+    if (stateWinner) activeSubscriptions = (activeSubscriptions ?? 0) + toNum(stateWinner.active_subscriptions)
 
     const flowWinner = latestWith(list, 'ss_revenue')
     if (flowWinner) {
@@ -108,7 +114,7 @@ export interface DailyMetrics {
   total_clicks:            number
   total_impressions:       number
   account_cvr:             number | null
-  ss_active_subscriptions: number
+  ss_active_subscriptions: number | null  // NULL = no balance for the day (INB-206 G5), never a false 0
   ss_revenue:              number
   ss_revenue_pct_of_total: number | null
 }
@@ -206,7 +212,7 @@ export async function calculateDerivedMetrics(
 
   // INB-136: carry state / distribute flow from the covering S&S period(s).
   const snsDay       = resolveSnsForDay(ss, date)
-  const ssActiveSubs = Math.round(snsDay.activeSubscriptions)
+  const ssActiveSubs = snsDay.activeSubscriptions == null ? null : Math.round(snsDay.activeSubscriptions)
   const ssRev        = snsDay.ssRevenue
 
   const metrics: DailyMetrics = {

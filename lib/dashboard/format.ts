@@ -30,6 +30,12 @@ export function fmtIntCompact(n: number): string {
   return int0.format(n);
 }
 
+// INB-206 G5: NULL (no value) renders as a dash; a genuine 0 renders as "0". The old
+// `value ? fmt(value) : '—'` pattern turned a real zero into a dash.
+export function fmtIntCompactOrDash(n: number | null): string {
+  return n == null ? '—' : fmtIntCompact(n);
+}
+
 /** -0.047 → "-4.7%". Always signed. */
 export function fmtPctSigned(p: number, decimals = 1): string {
   const v = (p * 100).toFixed(decimals);

@@ -131,13 +131,14 @@ test('resolveSnsForDay: inclusive coverage bounds; null date_range_end covers on
   const period = [sns('A1', 'S1', '2026-06-01', '2026-06-30', 100, 300)]
   assert.equal(mod.resolveSnsForDay(period, '2026-06-01').activeSubscriptions, 100, 'start day covered')
   assert.equal(mod.resolveSnsForDay(period, '2026-06-30').activeSubscriptions, 100, 'end day covered')
-  assert.equal(mod.resolveSnsForDay(period, '2026-05-31').activeSubscriptions, 0, 'day before start not covered')
-  assert.equal(mod.resolveSnsForDay(period, '2026-07-01').activeSubscriptions, 0, 'day after end not covered')
+  // INB-206 G5: an uncovered day has NO balance → NULL (was 0, a false "zero subscribers").
+  assert.equal(mod.resolveSnsForDay(period, '2026-05-31').activeSubscriptions, null, 'day before start not covered')
+  assert.equal(mod.resolveSnsForDay(period, '2026-07-01').activeSubscriptions, null, 'day after end not covered')
 
   const noEnd = [sns('A1', 'S1', '2026-06-05', null, 42, 84)]
   assert.equal(mod.resolveSnsForDay(noEnd, '2026-06-05').activeSubscriptions, 42, 'null end: start day covered')
   closeTo(mod.resolveSnsForDay(noEnd, '2026-06-05').ssRevenue, 84, 'null end: 1-day period, full value')
-  assert.equal(mod.resolveSnsForDay(noEnd, '2026-06-06').activeSubscriptions, 0, 'null end: no carry-forward')
+  assert.equal(mod.resolveSnsForDay(noEnd, '2026-06-06').activeSubscriptions, null, 'null end: no carry-forward')
 })
 
 // ---------------------------------------------------------------------------

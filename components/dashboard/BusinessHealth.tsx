@@ -5,7 +5,7 @@ import type {
   BusinessHealthData, CVRBuyBoxRow, MarketShareRow, MarketShareView, SSCards, BundleCards, SubcategoryRankRow,
   VirtualBundleData,
 } from '@/lib/dashboard/types';
-import { fmtPct, fmtPctSigned, fmtRank, fmtUSDCompact, fmtIntCompact } from '@/lib/dashboard/format'
+import { fmtPct, fmtPctSigned, fmtRank, fmtUSDCompact, fmtIntCompact, fmtIntCompactOrDash } from '@/lib/dashboard/format'
 
 function fmtIsoDate(iso: string): string {
   const [y, m, d] = iso.split('-')
@@ -271,7 +271,7 @@ function CVRRow({ row }: { row: CVRBuyBoxRow }) {
 function SSGrid({ cards }: { cards: SSCards }) {
   return (
     <div className="grid grid-cols-3 gap-[5px] mt-1">
-      <MiniCard label="Active subs"  value={cards.activeSubs ? fmtIntCompact(cards.activeSubs) : '—'}   mom={cards.activeSubsMoM}  nullLabel="first snapshot" nullLabelItalic />
+      <MiniCard label="Active subs"  value={fmtIntCompactOrDash(cards.activeSubs)}   mom={cards.activeSubsMoM}  nullLabel="first snapshot" nullLabelItalic />
       <MiniCard label="S&S revenue"  value={cards.ssRevenue ? fmtUSDCompact(cards.ssRevenue) : '—'}       mom={cards.ssRevenueMoM}   nullLabel="first snapshot" nullLabelItalic />
       <MiniCard label="Penetration"  value={cards.penetration != null ? fmtPct(cards.penetration) : '—'} mom={cards.penetrationMoM} nullLabel="first snapshot" nullLabelItalic />
     </div>

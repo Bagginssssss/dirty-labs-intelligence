@@ -83,7 +83,7 @@ export type CVRBuyBoxRow = {
 };
 
 export type SSCards = {
-  activeSubs: number;
+  activeSubs: number | null; // NULL = no balance in the period (INB-206 G5); 0 is a real zero
   activeSubsMoM: number | null;
   ssRevenue: number;
   ssRevenueMoM: number | null;

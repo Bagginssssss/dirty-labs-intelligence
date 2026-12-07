@@ -1,5 +1,6 @@
 import { supabaseAdmin } from '@/lib/supabase-admin'
-import { AccountSummary, MonthlyAccountRow } from './types'
+import type { AccountSummary, MonthlyAccountRow } from './types'
+import { latestCoveredActiveSubs, type ActiveSubsRow } from '@/lib/dashboard/snapshots'
 
 export async function getAccountSummary(
   brandId: string,
@@ -45,9 +46,10 @@ export async function getAccountSummary(
   const bizRevenue    = sum(bizRows, 'ordered_product_sales')
   const totalOrderItems = sum(bizRows, 'total_order_items')
 
-  // S&S subscriptions are a point-in-time count — use the most recent day's value
-  const lastRow = rows[rows.length - 1]
-  const ssActiveSubs = lastRow ? Number(lastRow['ss_active_subscriptions']) || 0 : 0
+  // S&S subscriptions are a point-in-time count — use the most recent day that HAS a value
+  // (INB-206 G5). The old last-row `Number(x) || 0` read a NULL/stale trailing day as 0 and
+  // told /api/analyze + chat the brand had zero subscribers. Same rule as the dashboard card.
+  const ssActiveSubs = latestCoveredActiveSubs(rows as unknown as ActiveSubsRow[])
 
   return {
     start_date:              startDate,
