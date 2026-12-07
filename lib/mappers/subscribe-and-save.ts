@@ -88,6 +88,104 @@ export function subscribeAndSaveZeroBalanceWarning(rows: readonly SnsGuardRow[])
   return null
 }
 
+// INB-206 — per-SKU BALANCE COLLAPSE detector (WARN, never NULL). Guard C only sees a file-level
+// failure (>50% of rows 0/null). Amazon's Period End Subscription Balance also breaks PER SKU — to 0 or
+// to small nonzero garbage (113101-FBA 13,448 → 110 on 06-06) — and four such pulls (06-06, 10-24,
+// 10-31, 11-06) logged `success`. A row collapses when, against the SKU's LAST STORED NON-NULL balance
+// from an earlier window:
+//   prior ≥ BALANCE_COLLAPSE_MIN_PRIOR (ignore noise on tiny SKUs)
+//   current ≤ prior × BALANCE_COLLAPSE_MAX_RETENTION
+//   S&S units shipped > 0 (a SKU still shipping subscriptions has subscribers)
+// Across 609 historical week-over-week observations, 15 land ≤20% and the next band (20–50%) holds 1.
+//
+// At ingest time an export glitch (drop → recover next pull), a genuine pause and a PLANNED catalog
+// migration (the 2-packs → bags transfer on 10-24) are indistinguishable, so the route STORES the value
+// and warns; the operator decides after the next pull. Nulling here would destroy a real signal.
+//
+// A NULL current balance is not flagged: NULL already renders as an honest gap (no false cliff), and a
+// mostly-NULL file is guard C's job.
+//
+// KNOWN LIMIT — consecutive per-SKU breakage is invisible: when a SKU's last stored balance is itself
+// 0 or under the floor (e.g. an unrepaired glitch from the previous pull), a second glitch in a row
+// cannot fire; it only shows when the recovery pull arrives. Bounded today (no SKU in prod has glitched
+// twice running) and pinned in tests/subscribe-and-save-collapse-inb206.test.ts.
+export const BALANCE_COLLAPSE_MIN_PRIOR = 25
+export const BALANCE_COLLAPSE_MAX_RETENTION = 0.2
+
+// A stored balance the route read back for this check: one SKU at one earlier window.
+export interface PriorBalanceRow {
+  sku: string
+  date_range_end: string
+  active_subscriptions: number
+}
+
+export interface BalanceCollapse {
+  sku: string
+  windowEnd: string
+  current: number
+  units: number
+  prior: number
+  priorEnd: string
+}
+
+// Prior = the stored non-null balance with the greatest date_range_end STRICTLY before the row's own
+// window (a re-upload of the same window, and anything later, is ignored). Same semantics as the
+// INB-206 pinned scope query's lag() over non-null rows. Results sorted by window, then SKU.
+export function subscribeAndSaveBalanceCollapses(
+  rows: readonly SnsGuardRow[],
+  priorRows: readonly SnsGuardRow[],
+): BalanceCollapse[] {
+  const bySku = new Map<string, PriorBalanceRow[]>()
+  for (const p of priorRows) {
+    const sku = p.sku, end = p.date_range_end, bal = p.active_subscriptions
+    if (typeof sku !== 'string' || typeof end !== 'string' || typeof bal !== 'number') continue
+    let list = bySku.get(sku)
+    if (!list) { list = []; bySku.set(sku, list) }
+    list.push({ sku, date_range_end: end, active_subscriptions: bal })
+  }
+
+  const out: BalanceCollapse[] = []
+  for (const r of rows) {
+    const sku = r.sku, windowEnd = r.date_range_end, current = r.active_subscriptions, units = r.ss_units_shipped
+    if (typeof sku !== 'string' || typeof windowEnd !== 'string') continue
+    if (typeof current !== 'number') continue          // NULL balance: an honest gap, not flagged
+    if (typeof units !== 'number' || units <= 0) continue
+    let prior: PriorBalanceRow | undefined
+    for (const p of bySku.get(sku) ?? []) {
+      if (p.date_range_end < windowEnd && (!prior || p.date_range_end > prior.date_range_end)) prior = p
+    }
+    if (!prior || prior.active_subscriptions < BALANCE_COLLAPSE_MIN_PRIOR) continue
+    // Ratio test. For integer balances it agrees exactly with the pinned SQL's numeric
+    // `current <= prior * 0.20`: an exact 20% ratio (25 → 5) rounds to the same double as the 0.2
+    // literal, and any other integer ratio sits far more than one ulp away from it.
+    if (current / prior.active_subscriptions > BALANCE_COLLAPSE_MAX_RETENTION) continue
+    out.push({ sku, windowEnd, current, units, prior: prior.active_subscriptions, priorEnd: prior.date_range_end })
+  }
+  return out.sort((a, b) => (a.windowEnd !== b.windowEnd ? (a.windowEnd < b.windowEnd ? -1 : 1) : a.sku < b.sku ? -1 : a.sku > b.sku ? 1 : 0))
+}
+
+const thousands = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+
+// The operator-facing [warning] (→ amber card via deriveBannerTone). Worded as "confirm whether this
+// was intended", NOT "the data is broken": a planned S&S phase-out / subscription transfer fires it too.
+// Must not contain ' | ' — the route joins messages with it in report_ingestion_log.error_message.
+export function subscribeAndSaveBalanceCollapseWarning(collapses: readonly BalanceCollapse[]): string | null {
+  if (collapses.length === 0) return null
+  const n = collapses.length
+  const windows = [...new Set(collapses.map(c => c.windowEnd))].join(', ')
+  const pct = Math.round(BALANCE_COLLAPSE_MAX_RETENTION * 100)
+  const list = collapses
+    .map(c => `${c.sku} ${thousands(c.prior)} → ${thousands(c.current)} (prior stored ${c.priorEnd}; ${thousands(c.units)} S&S units shipped)`)
+    .join('; ')
+  return (
+    `[warning] S&S Performance balance collapse — window ending ${windows}: ${n} SKU${n === 1 ? '' : 's'} fell to ` +
+    `≤${pct}% of their last stored Period End Subscription Balance while still shipping S&S units: ${list}. ` +
+    `Values were STORED as reported (not nulled). Confirm whether this was intended — e.g. a planned S&S ` +
+    `phase-out or a subscription transfer to another SKU. If it was not, recheck after the next pull: an ` +
+    `export glitch recovers to roughly the prior balance there.`
+  )
+}
+
 export function mapSubscribeAndSave(row: RawRow, brandId: string, context?: MapperContext): SubscribeAndSaveRow {
   const get = makeGetter(row)
 

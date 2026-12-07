@@ -4,7 +4,13 @@ import { detectReportType, REPORT_TYPE_TO_TABLE } from '@/lib/report-detector'
 import { deriveReportKey } from '@/lib/report-registry'
 import { getMapper, getBatchMapper } from '@/lib/mappers'
 import { unmappedSnsDailyColumns, snsDailyRangeViolations } from '@/lib/mappers/sns-dashboard-daily'
-import { subscribeAndSaveMixedWindowViolation, subscribeAndSaveNullRevenueViolation, subscribeAndSaveZeroBalanceWarning } from '@/lib/mappers/subscribe-and-save'
+import {
+  subscribeAndSaveMixedWindowViolation,
+  subscribeAndSaveNullRevenueViolation,
+  subscribeAndSaveZeroBalanceWarning,
+  subscribeAndSaveBalanceCollapses,
+  subscribeAndSaveBalanceCollapseWarning,
+} from '@/lib/mappers/subscribe-and-save'
 import { backdatedSnapshotViolation } from '@/lib/mappers/sns-dashboard-snapshots'
 import type { MappedRow } from '@/lib/mappers/types'
 import { buildSkuEconomicsFees, skuEconomicsWarnings } from '@/lib/mappers/sku-economics'
@@ -20,6 +26,37 @@ import { upsertCoverageForUpload } from '@/lib/coverage/maintain'
 import { snapshotNameOverlap, SMARTSCOUT_SNAPSHOT_OVERLAP_MIN } from '@/lib/smartscout/snapshot-overlap'
 
 const BATCH_SIZE = 500
+
+// INB-206 — stored non-null S&S balances for `skus` in windows strictly before `beforeEnd`, newest
+// first per SKU. ONE read (paged past the 1000-row PostgREST cap): PostgREST cannot express
+// DISTINCT ON, and an RPC would need a migration, so this returns every earlier non-null row for the
+// file's SKUs and subscribeAndSaveBalanceCollapses keeps the latest per SKU. Read-only — the mapped
+// rows and the upsert batch shape are untouched.
+//
+// TRIP-WIRE (G2 decision, 2026-12-07): this read grows ~24 rows per non-null weekly pull — about 610
+// rows for the 24 candidate SKUs of the 2026-10-31 file (671 across all 26 of its SKUs) — so it reaches
+// the 1000-row page around end of Q1 2027. When it starts needing a second page on a routine weekly
+// upload, switch to a 180-day lookback (`.gte('date_range_end', beforeEnd − 180 days)`) rather than
+// adding more paging. A SKU with no stored balance for six months has no meaningful prior to compare
+// against, so the lookback loses nothing.
+async function readPriorSubscriptionBalances(brandId: string, skus: string[], beforeEnd: string) {
+  const out: Record<string, unknown>[] = []
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabaseAdmin
+      .from('subscribe_and_save')
+      .select('sku,date_range_end,active_subscriptions')
+      .eq('brand_id', brandId)
+      .in('sku', skus)
+      .lt('date_range_end', beforeEnd)
+      .not('active_subscriptions', 'is', null)
+      .order('sku', { ascending: true })
+      .order('date_range_end', { ascending: false })
+      .range(from, from + 999)
+    if (error) throw new Error(error.message)
+    out.push(...(data ?? []))
+    if ((data?.length ?? 0) < 1000) return out
+  }
+}
 
 // ─── FK resolution helpers ────────────────────────────────────────────────────
 
@@ -258,6 +295,7 @@ export async function POST(request: Request) {
   let reportKey: string | null = null
   const ingestErrors: string[] = []
   let zeroBalanceNulled = false // INB-174 item 3: a broken-balance S&S upload → store, NULL the column, log partial
+  let balanceCollapseWarned = false // INB-206: per-SKU collapse (or its check failed) → store as-is, warn, log partial
 
   try {
     const formData = await request.formData()
@@ -465,6 +503,29 @@ export async function POST(request: Request) {
         for (const r of rows) (r as Record<string, unknown>).active_subscriptions = null
         zeroBalanceNulled = true
         ingestErrors.push(`[warning] S&S Performance zeroed-balance repair: ${zeroBal} active_subscriptions was NULLED on all ${rows.length} rows (revenue/units/penetration kept) — Period End Subscription Balance was not stored.`)
+      } else {
+        // (D) PER-SKU BALANCE COLLAPSE (INB-206) — WARN, never NULL. Only when guard C did not fire (it
+        // already NULLed every row → nothing left to compare). Candidates are rows that could flag at all:
+        // a non-null balance, S&S units > 0, a window end. One read for the file's SKUs; a read failure
+        // is a skipped check, not a failed upload (repair over reject — never 500 a good file).
+        const candidates = rows.filter(r =>
+          typeof r.active_subscriptions === 'number' && typeof r.ss_units_shipped === 'number' &&
+          r.ss_units_shipped > 0 && typeof r.sku === 'string' && r.sku !== '' && typeof r.date_range_end === 'string')
+        if (candidates.length > 0) {
+          const skus = [...new Set(candidates.map(r => r.sku as string))]
+          const maxEnd = candidates.map(r => r.date_range_end as string).sort().at(-1) as string
+          try {
+            const priors = await readPriorSubscriptionBalances(brandId, skus, maxEnd)
+            const collapseWarning = subscribeAndSaveBalanceCollapseWarning(subscribeAndSaveBalanceCollapses(candidates, priors))
+            if (collapseWarning) {
+              ingestErrors.push(collapseWarning)
+              balanceCollapseWarned = true
+            }
+          } catch (e) {
+            ingestErrors.push(`[warning] S&S Performance balance-collapse check skipped: the prior-balance lookup failed (${(e as Error).message}). Values were stored as reported; compare this pull with the previous one before relying on the subscriber trend.`)
+            balanceCollapseWarned = true
+          }
+        }
       }
     }
 
@@ -709,7 +770,7 @@ export async function POST(request: Request) {
       rows_deduplicated: rowsDeduplicated,
       rows_stored: rowsStored,
       rows_rejected: rowsRejected,
-      status: (rowsRejected === 0 && !feeWriteFailed && !zeroBalanceNulled) ? 'success' : rowsStored > 0 ? 'partial' : 'failed',
+      status: (rowsRejected === 0 && !feeWriteFailed && !zeroBalanceNulled && !balanceCollapseWarned) ? 'success' : rowsStored > 0 ? 'partial' : 'failed',
       error_message: ingestErrors.length ? ingestErrors.join(' | ') : null,
       ingestion_method: 'csv_upload',
     })
