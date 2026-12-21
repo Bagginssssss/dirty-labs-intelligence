@@ -1,3 +1,4 @@
+import Papa from 'papaparse'
 import type { RawRow } from './mappers/types'
 import { norm, parseNumeric } from './mappers/types'
 
@@ -19,12 +20,16 @@ import { norm, parseNumeric } from './mappers/types'
 //   • Rates are recomputed from the base metrics, in the percent-as-number scale the tables
 //     already use, so the file's own percent formatting cannot shift them by 100x.
 //
-// PROVISIONAL: header names come from Amazon's help pages and report builder, not from a real
-// export. Confirm them against a sample file before relying on this in production.
+// Header names and values were confirmed against real exports for 2026-11-21..2026-12-20.
+//
+// One exported file mixes ad products. splitUnifiedAdsFile (run by the upload page) cuts it into
+// one file per ad product, because each is a separate report in the tracker; the server accepts
+// only single-product files.
 
 export type UnifiedAdsResult =
   | { error: string }
-  | { reportType: string; tableName: string; hint?: string; rows: RawRow[] }
+  // omit: columns this file cannot supply, which the mapper would otherwise write as 0.
+  | { reportType: string; tableName: string; hint?: string; rows: RawRow[]; omit?: string[]; notes?: string[] }
 
 type Kind = 'campaign' | 'targeting' | 'search term' | 'converted product'
 
@@ -35,21 +40,26 @@ const TARGETS: Record<Kind, { reportType: string; tableName: string }> = {
   'converted product': { reportType: 'purchased_product_report', tableName: 'purchased_product_report' },
 }
 
-const TRAFFIC = ['Impressions', 'Clicks', 'Total cost', 'Sales', 'Purchases', 'Units sold']
+const TRAFFIC = ['Impressions', 'Clicks', 'Total cost', 'Sales', 'Purchases']
 
 const REQUIRED: Record<Kind, string[]> = {
   'campaign':          ['Campaign name', ...TRAFFIC],
-  'targeting':         ['Campaign name', 'Ad group name', 'Targeting', 'Targeting match type', ...TRAFFIC],
-  'search term':       ['Campaign name', 'Ad group name', 'Search term', 'Targeting', 'Targeting match type', ...TRAFFIC],
+  'targeting':         ['Campaign name', 'Ad group name', 'Targeting', 'Targeting match type', ...TRAFFIC, 'Units sold'],
+  'search term':       ['Campaign name', 'Ad group name', 'Search term', 'Targeting', 'Targeting match type', ...TRAFFIC, 'Units sold'],
   'converted product': ['Campaign name', 'Converted product ID'],
 }
 const REQUIRED_CONVERTED_SP = ['Advertised product ID', 'Sales (halo)', 'Purchases (halo)', 'Units sold (halo)']
 // All summed by the SB mapper, where a missing column would read as 0 and overwrite real values.
 const REQUIRED_CONVERTED_SB = [
-  'Product relevance', 'Sales', 'Purchases', 'Units sold',
+  'Sales', 'Purchases', 'Units sold',
+  'Sales (halo)', 'Purchases (halo)', 'Units sold (halo)',
   'Sales (new to brand)', 'Purchases (new to brand)', 'Units sold (new to brand)',
-  'Sales from clicks', 'Purchases from clicks', 'Units sold from clicks',
 ]
+const FROM_CLICKS: Record<string, string> = {
+  sales_click:  'Sales from clicks',
+  orders_click: 'Purchases from clicks',
+  units_click:  'Units sold from clicks',
+}
 
 // our column → unified header, copied as-is when the file carries it.
 const COPIED: Record<string, string> = {
@@ -63,9 +73,7 @@ const COPIED: Record<string, string> = {
   advertised_sku_units: 'Units sold (promoted)',
   other_sku_sales:      'Sales (halo)',
   other_sku_units:      'Units sold (halo)',
-  sales_click:  'Sales from clicks',
-  orders_click: 'Purchases from clicks',
-  units_click:  'Units sold from clicks',
+  ...FROM_CLICKS,
   ntb_sales_14d:  'Sales (new to brand)',
   ntb_orders_14d: 'Purchases (new to brand)',
   ntb_units_14d:  'Units sold (new to brand)',
@@ -110,7 +118,64 @@ function isUnified(headers: Set<string>): boolean {
     ['ad_product', 'total_cost', 'purchases', 'units_sold', 'converted_product_id'].some(h => headers.has(h))
 }
 
+export const isUnifiedAdsFile = (headers: string[]) => isUnified(new Set(headers.map(norm)))
+
 const isBlank = (v: string) => v === '' || v === '-' || v === '—'
+
+type Get = (header: string) => string
+
+const toTable = (rows: RawRow[]): Get[] => rows.map(row => {
+  const values: Record<string, string> = {}
+  for (const [k, v] of Object.entries(row)) values[norm(k)] = (v ?? '').trim()
+  return (header: string) => values[norm(header)] ?? ''
+})
+
+type Product = 'SP' | 'SB' | 'SD'
+
+// From the Ad product column when the file has one (null when it is a product we do not load),
+// else from the campaign name prefix, the convention every campaign must follow (CLAUDE.md).
+function productOf(get: Get, hasColumn: boolean): Product | null {
+  if (hasColumn) {
+    const value = get('Ad product')
+    if (/^sponsored products\b/i.test(value)) return 'SP'
+    if (/^sponsored brands\b/i.test(value)) return 'SB'
+    if (/^sponsored display\b/i.test(value)) return 'SD'
+    return null
+  }
+  const name = get('Campaign name').toUpperCase()
+  return name.startsWith('SB') ? 'SB' : name.startsWith('SD') ? 'SD' : 'SP'
+}
+
+// Amazon fills new-to-brand for Sponsored Brands and Display only, so a value on a row the name
+// says is Sponsored Products means the campaign breaks the naming convention.
+const misnamed = (table: Get[], hasColumn: boolean): string | undefined => hasColumn ? undefined :
+  table.find(get => productOf(get, false) === 'SP' && !isBlank(get('Purchases (new to brand)')))?.('Campaign name')
+
+// Search term files add "(Other)" rows (impressions that got no click) and rows with a blank term.
+// The legacy report had neither, and storing them would double search term impressions.
+const hasRealTerm = (get: Get) => !['', '(other)'].includes(get('Search term').toLowerCase())
+
+/** Cuts a mixed unified export into one CSV per ad product. Null = upload the file as it is. */
+export function splitUnifiedAdsFile(headers: string[], rows: RawRow[]): { label: string; csv: string }[] | null {
+  const present = new Set(headers.map(norm))
+  if (!isUnified(present)) return null
+  const hasColumn = present.has('ad_product')
+  const table = toTable(rows)
+  // Left whole, these reach the server's checks, which explain what is wrong.
+  if (misnamed(table, hasColumn)) return null
+  const products = table.map(get => productOf(get, hasColumn))
+  if (products.includes(null) || new Set(products).size < 2) return null
+
+  const productHeader = headers.find(h => norm(h) === 'ad_product') ?? 'Ad product'
+  const fields = hasColumn ? headers : [...headers, productHeader]
+  // "(Other)" is two thirds of a search term export; the server would leave it out anyway.
+  const isOther = (get: Get) => get('Search term').toLowerCase() === '(other)'
+  return ([['SP', 'Sponsored Products'], ['SB', 'Sponsored Brands']] as const).flatMap(([product, label]) => {
+    const part = rows.filter((_, i) => products[i] === product && !isOther(table[i]))
+    if (part.length === 0) return []
+    return [{ label, csv: Papa.unparse({ fields, data: part.map(row => fields.map(f => f === productHeader ? label : row[f] ?? '')) }) }]
+  })
+}
 
 export function adaptUnifiedAdsFile(headers: string[], rows: RawRow[]): UnifiedAdsResult | null {
   const present = new Set(headers.map(norm))
@@ -125,21 +190,23 @@ export function adaptUnifiedAdsFile(headers: string[], rows: RawRow[]): UnifiedA
   if (!present.has('date')) {
     return fail('it has no Date column, so the whole period would land on one day. Add the Date column in the report builder and export it again.')
   }
-  const missingBase = missing(['Ad product', ...REQUIRED[kind]])
+  const missingBase = missing(REQUIRED[kind])
   if (missingBase.length > 0) return fail(`it is missing: ${missingBase.join(', ')}. Add them in the report builder and export it again.`)
 
-  const table = rows.map(row => {
-    const values: Record<string, string> = {}
-    for (const [k, v] of Object.entries(row)) values[norm(k)] = (v ?? '').trim()
-    return (header: string) => values[norm(header)] ?? ''
-  })
-
-  const products = [...new Set(table.map(get => get('Ad product')))]
-  const isSP = products.every(p => /^sponsored products\b/i.test(p))
-  const isSB = products.every(p => /^sponsored brands\b/i.test(p))
-  if (!isSP && !isSB) {
-    return fail(`it needs one ad product per file, either Sponsored Products or Sponsored Brands. Found: ${products.map(p => p || '(blank)').join(', ')}.`)
+  const allRows = toTable(rows)
+  const hasColumn = present.has('ad_product')
+  const wrongName = misnamed(allRows, hasColumn)
+  if (wrongName) {
+    return fail(`campaign "${wrongName}" has new-to-brand figures but its name does not start with SB or SD. Rename it or add the Ad product column.`)
   }
+  const products = new Set(allRows.map(get => productOf(get, hasColumn)))
+  const isSP = products.size === 1 && products.has('SP')
+  const isSB = products.size === 1 && products.has('SB')
+  if (!isSP && !isSB) {
+    const found = [...new Set(allRows.map(get => hasColumn ? get('Ad product') || '(blank)' : String(productOf(get, false))))]
+    return fail(`it needs one ad product per file, either Sponsored Products or Sponsored Brands. Found: ${found.join(', ')}.`)
+  }
+  const table = kind === 'search term' ? allRows.filter(hasRealTerm) : allRows
   if (kind === 'converted product') {
     const missingConverted = missing(isSP ? REQUIRED_CONVERTED_SP : REQUIRED_CONVERTED_SB)
     if (missingConverted.length > 0) return fail(`it is missing: ${missingConverted.join(', ')}. Add them in the report builder and export it again.`)
@@ -162,30 +229,29 @@ export function adaptUnifiedAdsFile(headers: string[], rows: RawRow[]): UnifiedA
 
   if (kind === 'converted product') {
     if (isSP) return { ...TARGETS[kind], rows: convertedSpRows(table) }
-    const relevance = new Map(table.map(get => [get('Product relevance'), attributionType(get('Product relevance'))]))
-    const unknown = [...relevance].filter(([, type]) => type === null).map(([value]) => value || '(blank)')
-    if (unknown.length > 0) return fail(`it has Product relevance values the loader does not know: ${unknown.join(', ')}.`)
     return {
       reportType: 'sb_attributed_purchases',
       tableName: 'purchased_product_report',
-      rows: table.map(get => convertedSbRow(get, relevance.get(get('Product relevance')) as string)),
+      rows: table.flatMap(convertedSbRows),
+      omit: Object.entries(FROM_CLICKS).filter(([, header]) => !present.has(norm(header))).map(([column]) => column),
     }
   }
 
   const statusOk = table.every(get => STATUS_VALUES.has(get('Campaign delivery status').toUpperCase()))
   const targetingTypeOk = table.every(get => TARGETING_TYPE_VALUES.has(get('Targeting type')))
 
-  const adapted = table.map(get => {
+  const translated = table.map(get => {
     const out: RawRow = {
       campaign_name: get('Campaign name'),
       date: get('Date'),
       ad_type: isSP ? 'SP' : adTypeFromName(get('Campaign name')),
     }
     for (const [column, header] of Object.entries(COPIED)) {
+      // Amazon reports viewable impressions as 0 for Sponsored Products, meaning not measured.
+      if (isSP && column === 'viewable_impressions') continue
       if (present.has(norm(header))) out[column] = isBlank(get(header)) ? '' : get(header)
     }
     if (isSB) out.cost_type = get('Campaign cost type')
-    addRates(out, isSP && kind === 'campaign')
 
     if (kind === 'campaign') {
       // The route tells SP and SB campaign files apart by this column.
@@ -198,15 +264,30 @@ export function adaptUnifiedAdsFile(headers: string[], rows: RawRow[]): UnifiedA
       out.targeting = get('Targeting')
       // Product and auto targets are stored as "-"; match_type is part of the row's key.
       out.match_type = KEYWORD_MATCH_TYPES.has(matchType) ? matchType : '-'
-      if (kind === 'search term') out.customer_search_term = get('Search term')
+      if (kind === 'search term') {
+        // The legacy report wrote ASINs in lower case; the term is part of the row's key.
+        out.customer_search_term = get('Search term').toLowerCase()
+      }
     }
     return out
   })
 
-  return { ...TARGETS[kind], ...(isSB && kind !== 'campaign' ? { hint: 'SB' } : {}), rows: adapted }
-}
+  const adapted = kind === 'search term' ? sumMatchTypes(translated) : translated
+  for (const row of adapted) {
+    addRates(row, isSP && kind === 'campaign')
+    // The legacy SP targeting report gives a CPC of 0, not blank, to targets without clicks.
+    if (isSP && kind === 'targeting' && row.cpc === '') row.cpc = '0'
+  }
 
-type Get = (header: string) => string
+  const skippedSpend = allRows.filter(get => kind === 'search term' && !hasRealTerm(get))
+    .reduce((sum, get) => sum + (parseNumeric(get('Total cost')) ?? 0), 0)
+  return {
+    ...TARGETS[kind],
+    ...(isSB && kind !== 'campaign' ? { hint: 'SB' } : {}),
+    rows: adapted,
+    ...(skippedSpend > 0 ? { notes: [`[info] Left out rows where Amazon gives no search term ($${skippedSpend.toFixed(2)} spend).`] } : {}),
+  }
+}
 
 const adTypeFromName = (campaignName: string) => campaignName.toUpperCase().startsWith('SBV') ? 'SBV' : 'SB'
 
@@ -236,6 +317,33 @@ function duplicateGrain(kind: Kind, table: Get[]): string | null {
   return repeats > allowed
     ? `${repeats} rows repeat the same ${kind} and day. Remove extra breakdowns such as placement or ad, then export it again.`
     : null
+}
+
+// sp_search_term_report's key has no match type, so one search that matched the same keyword as
+// both exact and phrase would keep only its last row. Add them up under the match type with the
+// most spend. Runs before the rates are computed.
+function sumMatchTypes(rows: RawRow[]): RawRow[] {
+  const metrics = Object.keys(COPIED).filter(column => column !== 'bidding_strategy')
+  const groups = new Map<string, { row: RawRow; topSpend: number }>()
+  for (const row of rows) {
+    const key = JSON.stringify([row.campaign_name, row.ad_group_name, row.date, row.customer_search_term, row.targeting])
+    const spend = parseNumeric(row.spend) ?? 0
+    const group = groups.get(key)
+    if (!group) {
+      groups.set(key, { row: { ...row }, topSpend: spend })
+      continue
+    }
+    for (const column of metrics) {
+      const a = parseNumeric(group.row[column] ?? '')
+      const b = parseNumeric(row[column] ?? '')
+      if (a !== null || b !== null) group.row[column] = String(Math.round(((a ?? 0) + (b ?? 0)) * 100) / 100)
+    }
+    if (spend > group.topSpend) {
+      group.row.match_type = row.match_type
+      group.topSpend = spend
+    }
+  }
+  return [...groups.values()].map(g => g.row)
 }
 
 // Recomputes every rate from its base metrics (formulas verified against stored rows).
@@ -294,7 +402,9 @@ function convertedSpRows(table: Get[]): RawRow[] {
     group.orders += parseNumeric(get('Purchases (halo)')) ?? 0
     group.units  += parseNumeric(get('Units sold (halo)')) ?? 0
   }
-  return [...groups.values()].map(g => ({
+  // The rows without halo sales are other combinations than the legacy report's zero rows (none of
+  // 1,717 matched a legacy key in 30 days), so they would only add empty rows.
+  return [...groups.values()].filter(g => g.sales || g.orders || g.units).map(g => ({
     ...g.row,
     sales_7d: String(Math.round(g.sales * 100) / 100),
     other_sku_orders: String(g.orders),
@@ -302,30 +412,31 @@ function convertedSpRows(table: Get[]): RawRow[] {
   }))
 }
 
-function attributionType(relevance: string): string | null {
-  if (/halo/i.test(relevance)) return 'Brand Halo'
-  if (/promoted/i.test(relevance)) return 'Promoted'
-  return null
-}
-
-// SB: mapSbAttributedPurchases sums these per campaign, day, product and attribution type.
-function convertedSbRow(get: Get, attribution: string): RawRow {
-  return {
+// SB: mapSbAttributedPurchases sums these per campaign, day, product and attribution type. The
+// halo columns hold the brand-halo share of each total and the rest is promoted. New-to-brand is
+// not split by Amazon; it goes with the promoted share if there is one (no real row had both).
+function convertedSbRows(get: Get): RawRow[] {
+  const n = (header: string) => parseNumeric(get(header)) ?? 0
+  const halo = { sales: n('Sales (halo)'), orders: n('Purchases (halo)'), units: n('Units sold (halo)') }
+  const promoted = { sales: n('Sales') - halo.sales, orders: n('Purchases') - halo.orders, units: n('Units sold') - halo.units }
+  const shares = ([['Promoted', promoted], ['Brand Halo', halo]] as const)
+    .filter(([, share]) => share.orders || share.units || Math.abs(share.sales) >= 0.005)
+  return shares.map(([attribution, share], i) => ({
     campaign_name: get('Campaign name'),
     date: get('Date'),
     purchased_asin: get('Converted product ID'),
     attribution_type: attribution,
     cost_type: get('Campaign cost type'),
-    sales_14d:  get('Sales'),
-    orders_14d: get('Purchases'),
-    units_14d:  get('Units sold'),
-    ntb_sales_14d:  get('Sales (new to brand)'),
-    ntb_orders_14d: get('Purchases (new to brand)'),
-    ntb_units_14d:  get('Units sold (new to brand)'),
-    sales_click:  get('Sales from clicks'),
-    orders_click: get('Purchases from clicks'),
-    units_click:  get('Units sold from clicks'),
-  }
+    sales_14d:  share.sales.toFixed(2),
+    orders_14d: String(share.orders),
+    units_14d:  String(share.units),
+    ...(i === 0 ? {
+      ntb_sales_14d:  get('Sales (new to brand)'),
+      ntb_orders_14d: get('Purchases (new to brand)'),
+      ntb_units_14d:  get('Units sold (new to brand)'),
+      ...Object.fromEntries(Object.entries(FROM_CLICKS).map(([column, header]) => [column, get(header)])),
+    } : {}),
+  }))
 }
 
 // Runs after the mappers, on unified files only. The mappers emit null for every column a file
@@ -334,10 +445,10 @@ function convertedSbRow(get: Get, attribution: string): RawRow {
 // needs one shape. A rate the file's own numbers produced as null (no clicks) is still written.
 const DERIVED_ALWAYS = new Set(['ctr', 'cpc', 'acos', 'roas', 'cvr'])
 
-export function dropAbsentColumns<T extends Record<string, unknown>>(rows: T[]): T[] {
+export function dropAbsentColumns<T extends Record<string, unknown>>(rows: T[], omit: string[] = []): T[] {
   if (rows.length === 0) return rows
-  const absent = Object.keys(rows[0]).filter(k =>
-    !k.startsWith('_') && !DERIVED_ALWAYS.has(k) && rows.every(r => r[k] === null))
+  const absent = Object.keys(rows[0]).filter(k => omit.includes(k) ||
+    (!k.startsWith('_') && !DERIVED_ALWAYS.has(k) && rows.every(r => r[k] === null)))
   return rows.map(r => {
     const copy = { ...r }
     for (const k of absent) delete copy[k]

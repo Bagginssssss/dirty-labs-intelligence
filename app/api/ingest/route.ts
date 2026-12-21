@@ -364,6 +364,7 @@ export async function POST(request: Request) {
       reportType = unified.reportType
       tableName = unified.tableName
       detectionHint = unified.hint
+      if (unified.notes) ingestErrors.push(...unified.notes)
     } else if (reportTypeOverride && REPORT_TYPE_TO_TABLE[reportTypeOverride]) {
       reportType = reportTypeOverride
       tableName = REPORT_TYPE_TO_TABLE[reportTypeOverride]
@@ -454,7 +455,7 @@ export async function POST(request: Request) {
           })
           .filter((r): r is NonNullable<typeof r> => r !== null)
     // INB-236: never write a column the unified file does not carry (e.g. top_of_search_is).
-    const mappedRows = unified ? dropAbsentColumns(allMappedRows) : allMappedRows
+    const mappedRows = unified ? dropAbsentColumns(allMappedRows, unified.omit) : allMappedRows
 
     // INB-68: post-mapper count. Differs from rowsReceived when the mapper
     // reshapes rows — collapse (SmartScout variation rollup) or expansion
