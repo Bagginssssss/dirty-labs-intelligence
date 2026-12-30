@@ -57,3 +57,32 @@ export function mapPurchasedProduct(row: RawRow, brandId: string): PurchasedProd
     sales_7d:         parseNumeric(get('', '7 Day Other SKU Sales',      'sales_7d')),
   }
 }
+
+const add = (a: number | null, b: number | null) => (a === null ? b : b === null ? a : a + b)
+
+// The export has one row per ad group and target, but the table key is campaign, day, advertised
+// ASIN and purchased ASIN. Add the rows of a key together; the upsert would keep only the last one
+// (INB-237). Undated rows stay apart so the required-column check still rejects and counts each.
+export function mapPurchasedProductBatch(rows: RawRow[], brandId: string): PurchasedProductRow[] {
+  const groups = new Map<string, PurchasedProductRow>()
+  const undated: PurchasedProductRow[] = []
+
+  for (const raw of rows) {
+    const row = mapPurchasedProduct(raw, brandId)
+    if (!row.report_date) { undated.push(row); continue }
+
+    const key = JSON.stringify([row._campaign_amazon_id, row.report_date, row.advertised_asin, row.purchased_asin])
+    const sum = groups.get(key)
+    if (!sum) { groups.set(key, row); continue }
+
+    sum.units_7d         = add(sum.units_7d, row.units_7d)
+    sum.other_sku_orders = add(sum.other_sku_orders, row.other_sku_orders)
+    sum.sales_7d         = add(sum.sales_7d, row.sales_7d)
+  }
+
+  for (const row of groups.values()) {
+    // Round summed currency to cents to avoid float drift.
+    if (row.sales_7d !== null) row.sales_7d = Math.round(row.sales_7d * 100) / 100
+  }
+  return [...groups.values(), ...undated]
+}

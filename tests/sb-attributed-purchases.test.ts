@@ -179,7 +179,7 @@ test('nullable-key allowlist: EMPTY after INB-151 — the six latent tables were
 // e2e: SB upload aggregates + upserts with the 7-col key, logs report_key
 // ---------------------------------------------------------------------------
 
-const pprUpserts: { onConflict: string | null; count: number }[] = []
+const pprUpserts: { onConflict: string | null; count: number; rows: Record<string, unknown>[] }[] = []
 let logReportKey: unknown
 const dbDouble = createServer((req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost')
@@ -195,7 +195,7 @@ const dbDouble = createServer((req, res) => {
     if (req.method === 'POST' && url.pathname.endsWith('/rest/v1/purchased_product_report')) {
       let b: unknown = []
       try { b = JSON.parse(raw) } catch { /* ignore */ }
-      pprUpserts.push({ onConflict: url.searchParams.get('on_conflict'), count: Array.isArray(b) ? b.length : 1 })
+      pprUpserts.push({ onConflict: url.searchParams.get('on_conflict'), count: Array.isArray(b) ? b.length : 1, rows: (Array.isArray(b) ? b : [b]) as Record<string, unknown>[] })
     }
     if (req.method === 'POST' && url.pathname.endsWith('/rest/v1/report_ingestion_log')) {
       try { const b = JSON.parse(raw); logReportKey = (Array.isArray(b) ? b[0] : b).report_key } catch { /* ignore */ }
@@ -234,4 +234,53 @@ test('e2e: SB CSV → aggregated upsert on the 7-col key, report_key=sb_attribut
   assert.equal(logReportKey, 'sb_attributed_purchases')
   assert.ok(pprUpserts.length >= 1)
   assert.equal(pprUpserts[0].onConflict, 'brand_id,campaign_id,report_date,ad_type,advertised_asin,purchased_asin,attribution_type')
+})
+
+// ---------------------------------------------------------------------------
+// INB-237 — SP Purchased Product: the export has one row per ad group and target,
+// but the table key is campaign / day / advertised ASIN / purchased ASIN. Rows
+// that share a key must be ADDED, not overwritten (last row won: ~23% of sales lost).
+// ---------------------------------------------------------------------------
+
+const SP_CSV_ROW = (o: { group?: string; target?: string; sku?: string; purchased?: string; units: number; orders: number; sales: string }) =>
+  `"May 19, 2026",Dish,SP.CO.PT - Dish,United States,USD,${o.group ?? 'AG1'},Amazon,${o.sku ?? 'DL-1'},B0CYN6VF19,${o.target ?? 'dish soap'},EXACT,${o.purchased ?? 'B09B7WLWW3'},${o.units},${o.orders},${o.sales}`
+
+test('e2e: SP rows sharing a key are summed across ad groups, targets and SKUs', async () => {
+  pprUpserts.length = 0
+  const csv = [
+    SP_HEADERS.join(','),
+    SP_CSV_ROW({ target: 'dish soap', units: 1, orders: 1, sales: '$15.10' }),
+    SP_CSV_ROW({ target: 'dish pods', units: 2, orders: 1, sales: '$22.20' }),
+    SP_CSV_ROW({ group: 'AG2', sku: 'DL-1-FBM', units: 3, orders: 2, sales: '$30.30' }),
+    SP_CSV_ROW({ purchased: 'B0OTHER0001', units: 1, orders: 1, sales: '$9.99' }),
+  ].join('\n')
+  const body = new FormData()
+  body.append('file', new File([csv], 'Sponsored_Products_Purchased_product_report.csv', { type: 'text/csv' }))
+  body.append('brand_id', BRAND)
+  const res = await POST(new Request('http://localhost/api/ingest', { method: 'POST', body }))
+  const json = await res.json() as Record<string, unknown>
+  assert.equal(json.rows_received, 4)
+  assert.equal(json.rows_mapped, 2, 'three rows of one key become one; the other purchased ASIN stays')
+  assert.equal(json.rows_deduplicated, 0, 'nothing is dropped as a duplicate')
+  assert.equal(json.rows_stored, 2)
+  assert.equal(logReportKey, 'sp_purchased_product')
+  const row = pprUpserts.flatMap(u => u.rows).find(r => r.purchased_asin === 'B09B7WLWW3')!
+  assert.equal(row.sales_7d, 67.6)
+  assert.equal(row.units_7d, 6)
+  assert.equal(row.other_sku_orders, 4)
+  assert.equal(row.advertised_sku, 'DL-1', 'first SKU of the key is kept')
+})
+
+test('SP batch mapper: keeps absent metrics null and leaves undated rows apart', async () => {
+  const { mapPurchasedProductBatch } = await import('../lib/mappers/purchased-product.ts')
+  const base = { 'Campaign Name': 'SP.X', 'Advertised ASIN': 'A', 'Purchased ASIN': 'B' }
+  const out = mapPurchasedProductBatch([
+    { ...base, Date: 'May 19, 2026', '7 Day Other SKU Sales': '$5.00' },
+    { ...base, Date: 'May 19, 2026', '7 Day Other SKU Sales': '' },
+    { ...base, Date: '' },
+    { ...base, Date: '' },
+  ], BRAND)
+  assert.equal(out.length, 3, 'undated rows are not merged, so each one is still rejected and counted')
+  assert.equal(out[0].sales_7d, 5)
+  assert.equal(out[0].units_7d, null)
 })
