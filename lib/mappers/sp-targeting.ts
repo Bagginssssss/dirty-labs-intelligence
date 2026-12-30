@@ -70,8 +70,9 @@ export function mapSpTargeting(row: RawRow, brandId: string, context?: MapperCon
   // For SP rows, read from the Ad Type column or default to 'SP'.
   let adType: string
   if (isSB) {
+    // Unified files (INB-236) arrive with ad_type already resolved from their Ad product column.
     const prefix = campaignName.toUpperCase()
-    adType = prefix.startsWith('SBV') ? 'SBV' : prefix.startsWith('SB') ? 'SB' : 'SP'
+    adType = get('', 'Ad Type', 'ad_type') || (prefix.startsWith('SBV') ? 'SBV' : prefix.startsWith('SB') ? 'SB' : 'SP')
   } else {
     adType = get(null as unknown as string, 'Ad Type', 'ad_type') || 'SP'
   }

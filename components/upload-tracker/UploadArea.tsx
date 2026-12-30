@@ -8,19 +8,7 @@ import { detectReportType } from '@/lib/report-detector'
 import { requiresPeriodDates } from '@/lib/ingest-validation'
 import { COVERAGE_CONFIG } from '@/lib/coverage/config'
 import { deriveBannerTone } from '@/lib/upload/banner-tone'
-
-interface IngestResult {
-  status: string
-  report_type?: string
-  table?: string
-  rows_received?: number
-  rows_stored?: number
-  rows_rejected?: number
-  rows_deduplicated?: number
-  parse_errors?: string[]
-  error?: string
-  granularity_detected?: string
-}
+import { mergeResults, uploadParts, type IngestResult, type UploadPart } from '@/lib/upload/ingest-parts'
 
 export function UploadArea({ defaultBrandId }: { defaultBrandId: string }) {
   const router = useRouter()
@@ -91,24 +79,35 @@ export function UploadArea({ defaultBrandId }: { defaultBrandId: string }) {
     setLoading(true)
     setResult(null)
 
-    const body = new FormData()
-    body.append('file', file)
-    body.append('brand_id', brandId)
-    body.append('date_range_start', dateStart)
-    body.append('date_range_end', dateEnd)
-    if (subcategory) body.append('subcategory', subcategory)
+    const send = async (part: UploadPart): Promise<IngestResult> => {
+      const body = new FormData()
+      body.append('file', part.file)
+      body.append('brand_id', brandId)
+      body.append('date_range_start', dateStart)
+      body.append('date_range_end', dateEnd)
+      if (subcategory) body.append('subcategory', subcategory)
+      try {
+        const res = await fetch('/api/ingest', { method: 'POST', body })
+        return await res.json()
+      } catch (err) {
+        return { status: 'error', error: String(err) }
+      }
+    }
 
     try {
-      const res = await fetch('/api/ingest', { method: 'POST', body })
-      const json: IngestResult = await res.json()
+      const sent: { label: string | null; result: IngestResult }[] = []
+      for (const part of await uploadParts(file)) sent.push({ label: part.label, result: await send(part) })
+      const json = mergeResults(sent)
       setResult(json)
+      if (sent.some(p => p.result.status === 'ok')) {
+        await refreshTrackerCache()
+        router.refresh()
+      }
       if (json.status === 'ok') {
         // INB-152: clear the subcategory so a sticky selection can't leak into the next file
         // (a leftover choice ingested a Toilet Cleaners file as Stain Removers). Force an active
         // choice per file. Reset only on success — a failed upload keeps it for retry.
         setSubcategory('')
-        await refreshTrackerCache()
-        router.refresh()
       }
     } catch (err) {
       setResult({ status: 'error', error: String(err) })

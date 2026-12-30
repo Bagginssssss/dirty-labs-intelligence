@@ -1,6 +1,7 @@
 import { parseCSV, decodeFileContent } from '@/lib/csv-parser'
 import { partitionRequiredNotNull, periodDatesError, periodDateRangeError, dedupeByConflictKey } from '@/lib/ingest-validation'
 import { detectReportType, REPORT_TYPE_TO_TABLE } from '@/lib/report-detector'
+import { adaptUnifiedAdsFile, dropAbsentColumns } from '@/lib/unified-ads'
 import { deriveReportKey } from '@/lib/report-registry'
 import { getMapper, getBatchMapper } from '@/lib/mappers'
 import { unmappedSnsDailyColumns, snsDailyRangeViolations } from '@/lib/mappers/sns-dashboard-daily'
@@ -353,7 +354,18 @@ export async function POST(request: Request) {
     }
 
     // 2. Detect report type
-    if (reportTypeOverride && REPORT_TYPE_TO_TABLE[reportTypeOverride]) {
+    // INB-236: Amazon unified ads files are recognised first and translated to our column names.
+    // Undetected, one could match the generic campaign signature and overwrite good campaign rows.
+    const unified = adaptUnifiedAdsFile(parseResult.headers, parseResult.rows)
+    if (unified && 'error' in unified) {
+      return Response.json({ error: unified.error }, { status: 400 })
+    }
+    if (unified) {
+      reportType = unified.reportType
+      tableName = unified.tableName
+      detectionHint = unified.hint
+      if (unified.notes) ingestErrors.push(...unified.notes)
+    } else if (reportTypeOverride && REPORT_TYPE_TO_TABLE[reportTypeOverride]) {
       reportType = reportTypeOverride
       tableName = REPORT_TYPE_TO_TABLE[reportTypeOverride]
     } else {
@@ -433,14 +445,17 @@ export async function POST(request: Request) {
     }
 
     const mapperContext = { date_range_start: dateRangeStart, date_range_end: dateRangeEnd, hint: detectionHint, subcategory: subcategoryField, filename: file.name }
-    const mappedRows = batchMapper
-      ? batchMapper(parseResult.rows, brandId, mapperContext)
-      : parseResult.rows
+    const sourceRows = unified ? unified.rows : parseResult.rows
+    const allMappedRows = batchMapper
+      ? batchMapper(sourceRows, brandId, mapperContext)
+      : sourceRows
           .flatMap(row => {
             const result = mapper!(row, brandId, mapperContext)
             return Array.isArray(result) ? result : [result]
           })
           .filter((r): r is NonNullable<typeof r> => r !== null)
+    // INB-236: never write a column the unified file does not carry (e.g. top_of_search_is).
+    const mappedRows = unified ? dropAbsentColumns(allMappedRows, unified.omit) : allMappedRows
 
     // INB-68: post-mapper count. Differs from rowsReceived when the mapper
     // reshapes rows — collapse (SmartScout variation rollup) or expansion
