@@ -16,13 +16,17 @@ import { makeGetter, norm, parseDate, parseNumeric } from './types'
 // Fee types that are COMPONENTS of a rollup fee — they sum to the rollup, so any fee
 // summation must exclude components to avoid double-counting. Two rollups exist, both
 // verified per-row across the full 2025–2026 backlog with 0 exceptions:
-//   Base fulfillment fee     + Fuel and Logistics-related surcharge = FBA fulfillment fees
+//   Base fulfillment fee     + Fuel and Logistics-related surcharge
+//     + Low-inventory-level fee (only when billed)                  = FBA fulfillment fees
 //   Base monthly storage fee + Storage utilization surcharge        = Monthly inventory storage fee
-// (the storage rollup appears only in weeks Amazon bills storage.) Unknown fees default
+// (the storage rollup appears only in weeks Amazon bills storage.) Low-inventory-level fee first
+// appeared in the weeks of 2026-12-13 and 2026-12-20 (one SKU each) and reconciles to the cent in both.
+// Unknown fees default
 // non-component. Names are the exact Amazon header base (minus the triplet suffix).
 export const COMPONENT_FEES = new Set<string>([
   'Base fulfillment fee',
   'Fuel and Logistics-related surcharge',
+  'Low-inventory-level fee',
   'Base monthly storage fee',
   'Storage utilization surcharge',
 ])

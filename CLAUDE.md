@@ -121,7 +121,7 @@ supabase/migrations/     — 61 migration files (001–063; 021–022 never used
            smartscout_subcategory_products, smartscout_subcategory_brands
 - Fees/COGS (INB-162): sku_economics_weekly (weekly MSKU fee economics; Amazon Net
            proceeds is PRE-COGS), sku_economics_fees (long fee lines; component rollup:
-           Base fulfillment + Fuel surcharge = FBA fulfillment fees), cogs (internal
+           Base fulfillment + Fuel surcharge + Low-inventory-level = FBA fulfillment fees), cogs (internal
            effective-dated unit costs, internal_sku-primary = MSKU base, SCD-2 write)
 - Profitability views (INB-162, migration 051): sku_profitability_weekly (msku),
            _monthly, _yearly, _weekly_by_asin, _weekly_by_parent_asin. net_profit =

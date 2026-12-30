@@ -167,6 +167,24 @@ test('INB-188 guard: Sales data under doubled-spaced (Share) headers → identif
   assert.equal(v.length, 30, 'every date: ~20k dollars landed in sns_sales_share (> 1)')
 })
 
+// ── zero-sales days (Christmas Day 2026) ────────────────────────────────────────────
+const salesDay = (reorder: string, sns: string, buyAgain: string) => mapSnsDashboardDaily({
+  'calc_date_granularity': '2026-12-25 00:00:00',
+  'Total Reorder (CUSTOM)': reorder, 'Subscribe & Save (CUSTOM)': sns, 'Buy Again & Save (CUSTOM)': buyAgain,
+}, BRAND)
+
+test('range guard: a day with no sales at all is accepted and stored as 0', () => {
+  assert.deepEqual(snsDailyRangeViolations(salesDay('0', '0', '0')), [])
+  assert.deepEqual(snsDailyRangeViolations(salesDay('', '0', '')), [])
+  assert.equal(salesDay('0', '0', '0').find(r => r.metric === 'sns_sales')!.value, 0)
+})
+
+test('range guard: S&S 0 beside other sales, or any fraction, still blocks', () => {
+  assert.equal(snsDailyRangeViolations(salesDay('36073.09', '0', '0')).length, 1)
+  assert.equal(snsDailyRangeViolations(salesDay('0', '0', '95')).length, 1)
+  assert.equal(snsDailyRangeViolations(salesDay('0', '0.33', '0')).length, 1)
+})
+
 // ── route e2e (HTTP-double pattern, per ingest-sns-dashboard.test.ts) ─────────────────
 const dbDouble = createServer((req, res) => {
   const wantsObject = (req.headers.accept ?? '').includes('vnd.pgrst.object')

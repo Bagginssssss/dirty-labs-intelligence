@@ -158,12 +158,22 @@ export function mapSnsDashboardDaily(row: RawRow, brandId: string, _context?: Ma
 // INB-167 value-range guard: sns_sales is dollars (≥ 1); sns_sales_share is a fraction (≤ 1). A
 // violation means a column was mis-routed (the exact class of the doubled-space collapse). Fail
 // loudly at upload — same posture as the INB-166 item-4 null-key guard. Nulls are ignored.
+//
+// Zero-sales days are real: Amazon books no sales on Christmas Day (the 2026-12-25 row shipped 0 in the
+// Sales file and blank in the Share file). sns_sales = 0 is accepted only when EVERY other sales metric
+// for that date is also 0 or blank; a lone 0 beside non-zero sales still blocks.
 export function snsDailyRangeViolations(mappedRows: MappedRow[]): string[] {
   const bad: string[] = []
+  const datesWithOtherSales = new Set(
+    mappedRows
+      .filter(r => (r.metric === 'reorder_sales' || r.metric === 'buy_again_sales') && r.value != null && r.value !== 0)
+      .map(r => r.metric_date),
+  )
   for (const r of mappedRows) {
     const v = r.value as number | null
     if (v == null) continue
-    if (r.metric === 'sns_sales' && v < 1) {
+    const zeroSalesDay = v === 0 && !datesWithOtherSales.has(r.metric_date)
+    if (r.metric === 'sns_sales' && v < 1 && !zeroSalesDay) {
       bad.push(`sns_sales=${v} on ${r.metric_date} (< 1 — expected dollars; a %-share column may be mis-routed here)`)
     }
     if (r.metric === 'sns_sales_share' && v > 1) {

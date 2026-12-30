@@ -98,7 +98,8 @@ test('COMPONENT_FEES covers both rollup component pairs (INB-162 addendum: stora
   assert.ok(COMPONENT_FEES.has('Fuel and Logistics-related surcharge'))
   assert.ok(COMPONENT_FEES.has('Base monthly storage fee'))
   assert.ok(COMPONENT_FEES.has('Storage utilization surcharge'))
-  assert.equal(COMPONENT_FEES.size, 4)
+  assert.ok(COMPONENT_FEES.has('Low-inventory-level fee'))
+  assert.equal(COMPONENT_FEES.size, 5)
 })
 
 // ── active / skip boundary ─────────────────────────────────────────────────────────
@@ -181,4 +182,28 @@ test('skuEconomicsWarnings: populated COGS/Misc column is flagged loudly', () =>
   const withCogs = { ...SALES_ROW, 'Cost of goods sold per unit': '2.50' }
   const w = skuEconomicsWarnings([withCogs])
   assert.ok(w.some(m => /Cost of goods sold/.test(m)))
+})
+
+// The real 110197-FBA row, week of 2026-12-20. Amazon's FBA fulfillment fees (979.42) already contains
+// the Low-inventory-level fee: 894.49 + 31.29 + 53.64. Counting it again broke the identity by $53.64.
+test('Low-inventory-level fee is a component of FBA fulfillment fees: no warning, is_component set', () => {
+  const row: Record<string, string> = {
+    ...rowOf({
+      'Amazon store': 'US', 'Start date': '12/20/2026', 'End date': '12/26/2026', 'ASIN': 'B0C34XDGFG', 'MSKU': '110197-FBA',
+      'Units sold': '181', 'Net sales': '2980.10',
+      'Base fulfillment fee total': '894.49', 'Fuel and Logistics-related surcharge total': '31.29',
+      'FBA fulfillment fees total': '979.42', 'Referral fee total': '444.28', 'Sponsored Products charge total': '58.57',
+      'Net proceeds total': '1341.17',
+    }),
+    'Low-inventory-level fee per unit': '0.36', 'Low-inventory-level fee quantity': '149', 'Low-inventory-level fee total': '53.64',
+    // The row's remaining fees, so the identity is the real one.
+    'FBA inbound placement service fee per unit': '0.36', 'FBA inbound placement service fee quantity': '499', 'FBA inbound placement service fee total': '179.64',
+    'FBA Inventory Reimbursement per unit': '-7.04', 'FBA Inventory Reimbursement quantity': '3', 'FBA Inventory Reimbursement total': '-21.12',
+    'Referral Fee Refunds per unit': '-2.32', 'Referral Fee Refunds quantity': '1', 'Referral Fee Refunds total': '-2.32',
+    'Refund administration fee per unit': '0.46', 'Refund administration fee quantity': '1', 'Refund administration fee total': '0.46',
+  }
+  assert.deepEqual(skuEconomicsWarnings([row]), [])
+  const fee = buildSkuEconomicsFees([row], BRAND).find(f => f.fee_type === 'Low-inventory-level fee')!
+  assert.equal(fee.total, 53.64)
+  assert.equal(fee.is_component, true)
 })
