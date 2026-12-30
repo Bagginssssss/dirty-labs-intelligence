@@ -42,17 +42,19 @@ export function mapSmartscoutSubcategoryBrands(
     ? normalizeSmartscoutSubcategory(context.subcategory)
     : ''
 
+  // SmartScout renamed two headers in June 2026 ("Monthly Revenue", "Avg. Number of Sellers").
+  // Both spellings are accepted so older exports still load.
   return [{
     brand_id:                brandId,
     snapshot_date:           snapshotDate,
     brand_name:              brandName,
     subcategory,
-    est_monthly_revenue:     parseNumeric(get('', 'Estimated Monthly Revenue', 'est_monthly_revenue')),
+    est_monthly_revenue:     parseNumeric(get('', 'Monthly Revenue', 'Estimated Monthly Revenue', 'est_monthly_revenue')),
     market_share:            parseNumeric(get('', 'Market Share', 'market_share')),
     market_share_change:     parseNumeric(get('', 'Market Share Change', 'market_share_change')),
     ad_spend_share:          parseNumeric(get('', 'Ad Spend Share', 'ad_spend_share')),
     dominant_seller_country: get('', 'Dominant Seller Country', 'dominant_seller_country') || null,
-    avg_num_sellers:         parseNumeric(get('', 'Average Number of Sellers', 'avg_num_sellers')),
+    avg_num_sellers:         parseNumeric(get('', 'Avg. Number of Sellers', 'Average Number of Sellers', 'avg_num_sellers')),
     avg_package_volume:      parseNumeric(get('', 'Average Package Volume', 'avg_package_volume')),
     est_monthly_units:       parseNumeric(get('', 'Estimated Monthly Units Sold', 'est_monthly_units')),
     num_asins:               parseNumeric(get('', 'Number of ASINs', 'num_asins')),
