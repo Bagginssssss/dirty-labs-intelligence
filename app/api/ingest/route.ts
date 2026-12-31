@@ -1,5 +1,5 @@
 import { parseCSV, decodeFileContent } from '@/lib/csv-parser'
-import { partitionRequiredNotNull, periodDatesError, periodDateRangeError, dedupeByConflictKey } from '@/lib/ingest-validation'
+import { summaryFileError, partitionRequiredNotNull, periodDatesError, periodDateRangeError, dedupeByConflictKey } from '@/lib/ingest-validation'
 import { detectReportType, REPORT_TYPE_TO_TABLE } from '@/lib/report-detector'
 import { adaptUnifiedAdsFile, dropAbsentColumns } from '@/lib/unified-ads'
 import { reconcileAmazonIds, type AmazonIds } from '@/lib/amazon-ids'
@@ -24,6 +24,7 @@ import { REPORT_REGISTRY } from '@/lib/upload-tracker/registry'
 import { periodStart } from '@/lib/upload-tracker/gaps'
 import { UPSERT_CONFLICT_KEYS } from '@/lib/upsert-config'
 import { calculateDerivedMetricsRange, recalcPlanForUpload } from '@/lib/derived-metrics'
+import { INTEGRITY_TABLES, checkDataIntegrity, describeFinding } from '@/lib/data-integrity-check'
 import { upsertCoverageForUpload } from '@/lib/coverage/maintain'
 import { snapshotNameOverlap, SMARTSCOUT_SNAPSHOT_OVERLAP_MIN } from '@/lib/smartscout/snapshot-overlap'
 
@@ -413,6 +414,12 @@ export async function POST(request: Request) {
         { error: `Could not detect report type. Headers: ${parseResult.headers.slice(0, 8).join(', ')}` },
         { status: 400 }
       )
+    }
+
+    // A summary export would put a whole period's totals on its first day.
+    const summaryError = unified ? null : summaryFileError(tableName, parseResult.rows)
+    if (summaryError) {
+      return Response.json({ error: summaryError }, { status: 400 })
     }
 
     if (reportType === 'smartscout_subcategory_brands' && !subcategoryField) {
@@ -857,6 +864,18 @@ export async function POST(request: Request) {
       }
     }
 
+    // 8. Compare this upload's dates with the other reports. The upload already succeeded, so this only
+    // warns. A mismatch is normal until every report of the same pull has been loaded.
+    let integrityStatus: 'ok' | 'findings' | 'unavailable' | 'skipped' = 'skipped'
+    if (rowsStored > 0 && actualDateStart && actualDateEnd && INTEGRITY_TABLES.has(tableName)) {
+      const integrity = await checkDataIntegrity(brandId, actualDateStart, actualDateEnd)
+      integrityStatus = integrity.status
+      ingestErrors.push(...integrity.findings.map(describeFinding))
+      if (integrity.status === 'unavailable') {
+        ingestErrors.push(`[warning] The data check did not run: ${integrity.message}`)
+      }
+    }
+
     // Surface detected granularity for BA Customer Loyalty uploads so operator can verify.
     const granularityDetected = (reportType === 'brand_analytics_customer_loyalty' && mappedRows.length > 0)
       ? (mappedRows[0] as Record<string, unknown>).granularity as string
@@ -873,6 +892,7 @@ export async function POST(request: Request) {
       rows_deduplicated: rowsDeduplicated,
       ...(reportType === 'sku_economics_weekly' ? { fee_rows_stored: feeRowsStored, fee_write_status: feeWriteFailed ? 'failed' : 'ok' } : {}),
       recalc_status: recalcStatus,
+      integrity_status: integrityStatus,
       ...(recalcPlan ? { recalc_window: recalcPlan } : {}),
       parse_errors: ingestErrors,
       ...(granularityDetected ? { granularity_detected: granularityDetected } : {}),

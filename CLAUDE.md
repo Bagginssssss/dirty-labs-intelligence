@@ -11,7 +11,7 @@ Agentic PPC manager — not primarily a dashboard. AI agent understands Dirty La
 - Live URL: https://dirty-labs-intelligence.vercel.app
 - GitHub: https://github.com/Bagginssssss/dirty-labs-intelligence
 - Local: /Users/darrenbilbao/dirty-labs-intelligence
-- Current migration: 063
+- Current migration: 065
 
 ## Tech Stack
 - Next.js 16, TypeScript, Tailwind CSS, App Router
@@ -64,6 +64,13 @@ Detection (INB-88): tests/upsert-constraint-check.test.ts (suite fails),
 (`upsert_constraint_check` + `degraded: true` — always HTTP 200; the suite and
 script are the enforcing surfaces).
 
+### Cross-report integrity check
+`data_integrity_check(brand, from, to)` (migration 065) compares reports that must agree: targeting, search
+terms and purchased products against campaigns, child-ASIN and SKU economics against the daily business
+report, dashboard totals against their sources, plus missing days and renamed campaigns counted twice.
+It runs after every upload (findings appear in the upload result) and via `npm run check:integrity`.
+Summary (non-daily) ad exports are rejected at upload (`summaryFileError`).
+
 #### Adding a new ingestion table — checklist (MANDATORY)
 1. The table's migration MUST include the UNIQUE constraint matching the upsert
    conflict key (see migration 030 for the pattern).
@@ -110,10 +117,10 @@ app/
     analyze/route.ts     — POST AI analysis endpoint, all analysis types
     calculate-metrics/route.ts — POST derived metrics calculation
     health/route.ts      — GET health check
-supabase/migrations/     — 61 migration files (001–063; 021–022 never used)
+supabase/migrations/     — 63 migration files (001–065; 021–022 never used)
 ```
 
-## Database Tables (61 migrations)
+## Database Tables (63 migrations)
 - Reference: brands, asins, campaigns, ad_groups
 - Reports: sp_search_term_report, sp_targeting_report, sp_campaign_performance,
            business_report, purchased_product_report, scale_insights_bid_log,

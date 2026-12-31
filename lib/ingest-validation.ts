@@ -189,3 +189,25 @@ export function periodDatesError(
     `the period you selected in the source UI, then re-upload.`
   )
 }
+
+// ---------------------------------------------------------------------------
+// Summary-file gate for the ad reports
+//
+// Amazon's old ad reports can be exported with Time unit = Summary: one row per campaign for the whole
+// period, with a Start Date and an End Date instead of a Date. The mappers fall back to Start Date, so
+// a month of spend lands on its first day, and daily rows loaded later are added on top. That is how
+// March 1 to April 17, 2026 was stored wrong. When a Date column exists, Start/End Date mean the
+// campaign's own flight dates, so those files pass.
+// ---------------------------------------------------------------------------
+const DAILY_AD_TABLES = new Set([
+  'sp_campaign_performance', 'sp_targeting_report', 'sp_search_term_report', 'purchased_product_report',
+])
+
+export function summaryFileError(tableName: string, rows: Record<string, unknown>[]): string | null {
+  if (!DAILY_AD_TABLES.has(tableName)) return null
+  const row = rows.find(r => isEmpty(r['Date']) && !isEmpty(r['Start Date']) && !isEmpty(r['End Date']) &&
+    String(r['Start Date']).trim() !== String(r['End Date']).trim())
+  if (!row) return null
+  return `This is a summary export: one row covers ${row['Start Date']} to ${row['End Date']}. ` +
+    'Export it again with Time unit set to Daily. No rows were stored.'
+}
