@@ -1,6 +1,7 @@
 import Papa from 'papaparse'
 import type { RawRow } from './mappers/types'
 import { norm, parseNumeric } from './mappers/types'
+import type { AmazonIds } from './amazon-ids'
 
 // INB-236 — Amazon unified ads reports (the replacement for the sponsored ads reports
 // Amazon closes on 2027-01-31).
@@ -11,8 +12,8 @@ import { norm, parseNumeric } from './mappers/types'
 //
 // Rules that protect stored data:
 //   • campaigns.campaign_id / ad_groups.ad_group_id hold NAMES. Unified files also carry
-//     numeric Amazon IDs; passing those through would create a second copy of every campaign,
-//     so they are never emitted.
+//     numeric Amazon IDs; storing those as campaign_id would create a second copy of every campaign,
+//     so they are returned separately (ids) and used only to recognise renames (INB-240).
 //   • A file without a daily Date column is rejected (three of Amazon's four templates default
 //     to one total per date range, which would land a whole period on one day).
 //   • A column the file does not carry is never written (dropAbsentColumns), so a re-load of
@@ -29,7 +30,7 @@ import { norm, parseNumeric } from './mappers/types'
 export type UnifiedAdsResult =
   | { error: string }
   // omit: columns this file cannot supply, which the mapper would otherwise write as 0.
-  | { reportType: string; tableName: string; hint?: string; rows: RawRow[]; omit?: string[]; notes?: string[] }
+  | { reportType: string; tableName: string; hint?: string; rows: RawRow[]; ids: AmazonIds; omit?: string[]; notes?: string[] }
 
 type Kind = 'campaign' | 'targeting' | 'search term' | 'converted product'
 
@@ -43,10 +44,10 @@ const TARGETS: Record<Kind, { reportType: string; tableName: string }> = {
 const TRAFFIC = ['Impressions', 'Clicks', 'Total cost', 'Sales', 'Purchases']
 
 const REQUIRED: Record<Kind, string[]> = {
-  'campaign':          ['Campaign name', ...TRAFFIC],
-  'targeting':         ['Campaign name', 'Ad group name', 'Targeting', 'Targeting match type', ...TRAFFIC, 'Units sold'],
-  'search term':       ['Campaign name', 'Ad group name', 'Search term', 'Targeting', 'Targeting match type', ...TRAFFIC, 'Units sold'],
-  'converted product': ['Campaign name', 'Converted product ID'],
+  'campaign':          ['Campaign ID', 'Campaign name', ...TRAFFIC],
+  'targeting':         ['Campaign ID', 'Campaign name', 'Ad group ID', 'Ad group name', 'Targeting', 'Targeting match type', ...TRAFFIC, 'Units sold'],
+  'search term':       ['Campaign ID', 'Campaign name', 'Ad group ID', 'Ad group name', 'Search term', 'Targeting', 'Targeting match type', ...TRAFFIC, 'Units sold'],
+  'converted product': ['Campaign ID', 'Campaign name', 'Converted product ID'],
 }
 const REQUIRED_CONVERTED_SP = ['Advertised product ID', 'Sales (halo)', 'Purchases (halo)', 'Units sold (halo)']
 // All summed by the SB mapper, where a missing column would read as 0 and overwrite real values.
@@ -226,12 +227,15 @@ export function adaptUnifiedAdsFile(headers: string[], rows: RawRow[]): UnifiedA
 
   const grainError = duplicateGrain(kind, table)
   if (grainError) return fail(grainError)
+  const ids = amazonIds(table, kind === 'targeting' || kind === 'search term')
+  if (typeof ids === 'string') return fail(ids)
 
   if (kind === 'converted product') {
-    if (isSP) return { ...TARGETS[kind], rows: convertedSpRows(table) }
+    if (isSP) return { ...TARGETS[kind], ids, rows: convertedSpRows(table) }
     return {
       reportType: 'sb_attributed_purchases',
       tableName: 'purchased_product_report',
+      ids,
       rows: table.flatMap(convertedSbRows),
       omit: Object.entries(FROM_CLICKS).filter(([, header]) => !present.has(norm(header))).map(([column]) => column),
     }
@@ -284,12 +288,43 @@ export function adaptUnifiedAdsFile(headers: string[], rows: RawRow[]): UnifiedA
   return {
     ...TARGETS[kind],
     ...(isSB && kind !== 'campaign' ? { hint: 'SB' } : {}),
+    ids,
     rows: adapted,
     ...(skippedSpend > 0 ? { notes: [`[info] Left out rows where Amazon gives no search term ($${skippedSpend.toFixed(2)} spend).`] } : {}),
   }
 }
 
 const adTypeFromName = (campaignName: string) => campaignName.toUpperCase().startsWith('SBV') ? 'SBV' : 'SB'
+
+// Pairs every name with Amazon's ID (exported as ="123" so that Excel keeps the digits). Returns the
+// reason when a name and an ID do not match one to one, because rows are stored per name.
+function amazonIds(table: Get[], withAdGroups: boolean): AmazonIds | string {
+  const ids: AmazonIds = { campaigns: new Map(), adGroups: new Map() }
+  const read = (get: Get, header: string) => get(header).replace(/^="?|"$/g, '')
+  const pair = (names: Map<string, string>, seen: Map<string, string>, name: string, id: string, label: string) => {
+    if (!/^\d+$/.test(id)) return `"${id}" under ${label} ID for "${name}" is not a whole number. Upload the file as Amazon exported it, without saving it in Excel first.`
+    if ((names.get(name) ?? id) !== id) return `the ${label.toLowerCase()} name "${name}" belongs to two different IDs. Rename one of them in Amazon, then export it again.`
+    if ((seen.get(id) ?? name) !== name) return `the ${label.toLowerCase()} ID ${id} has two different names, "${seen.get(id)}" and "${name}". Export it again.`
+    names.set(name, id)
+    seen.set(id, name)
+    return null
+  }
+  const campaignNames = new Map<string, string>()
+  const adGroupNames = new Map<string, Map<string, string>>()
+  for (const get of table) {
+    const campaign = get('Campaign name')
+    const error = pair(ids.campaigns, campaignNames, campaign, read(get, 'Campaign ID'), 'Campaign')
+    if (error) return error
+    if (!withAdGroups) continue
+    if (!ids.adGroups.has(campaign)) {
+      ids.adGroups.set(campaign, new Map())
+      adGroupNames.set(campaign, new Map())
+    }
+    const adGroupError = pair(ids.adGroups.get(campaign)!, adGroupNames.get(campaign)!, get('Ad group name'), read(get, 'Ad group ID'), 'Ad group')
+    if (adGroupError) return adGroupError
+  }
+  return ids
+}
 
 // An extra breakdown (placement, ad, device) splits a day into several rows, and the upsert
 // would keep only the last one. Campaign files must be unique; targeting and search term files

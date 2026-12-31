@@ -2,6 +2,7 @@ import { parseCSV, decodeFileContent } from '@/lib/csv-parser'
 import { partitionRequiredNotNull, periodDatesError, periodDateRangeError, dedupeByConflictKey } from '@/lib/ingest-validation'
 import { detectReportType, REPORT_TYPE_TO_TABLE } from '@/lib/report-detector'
 import { adaptUnifiedAdsFile, dropAbsentColumns } from '@/lib/unified-ads'
+import { reconcileAmazonIds, type AmazonIds } from '@/lib/amazon-ids'
 import { deriveReportKey } from '@/lib/report-registry'
 import { getMapper, getBatchMapper } from '@/lib/mappers'
 import { unmappedSnsDailyColumns, snsDailyRangeViolations } from '@/lib/mappers/sns-dashboard-daily'
@@ -61,7 +62,33 @@ async function readPriorSubscriptionBalances(brandId: string, skus: string[], be
 
 // ─── FK resolution helpers ────────────────────────────────────────────────────
 
-// Resolves (or creates) a campaign row and returns its UUID.
+// INB-240 — a file without Amazon IDs has only a name. Prefer the row that has an Amazon ID when two
+// share the name, then a row that used to have it, so a rename never creates a second row.
+async function findByName(
+  table: 'campaigns' | 'ad_groups', columns: string,
+  parent: [column: string, value: string], key: string, amazonColumn: string, name: string,
+) {
+  const byName = await supabaseAdmin.from(table).select(columns).eq(...parent).eq(key, name)
+    .order(amazonColumn, { ascending: true, nullsFirst: false }).limit(1).maybeSingle()
+  if (byName.error) throw new Error(`could not look up "${name}" in ${table}: ${byName.error.message}`)
+  if (byName.data) return byName.data as unknown as Record<string, unknown>
+  const former = await supabaseAdmin.from(table).select(columns).eq(...parent)
+    .contains('previous_names', `{${JSON.stringify(name)}}`).limit(1).maybeSingle()
+  if (former.error) throw new Error(`could not look up "${name}" in ${table}: ${former.error.message}`)
+  return former.data as unknown as Record<string, unknown> | null
+}
+
+async function findByAmazonId(
+  table: 'campaigns' | 'ad_groups', columns: string,
+  parent: [column: string, value: string], amazonColumn: string, uniqueId: string,
+) {
+  const { data, error } = await supabaseAdmin.from(table).select(columns).eq(...parent).eq(amazonColumn, uniqueId).maybeSingle()
+  if (error) throw new Error(`could not look up Amazon ID ${uniqueId} in ${table}: ${error.message}`)
+  return data as unknown as Record<string, unknown> | null
+}
+
+// Resolves (or creates) a campaign row and returns its UUID. amazonId is the campaign NAME (see
+// lib/unified-ads.ts); uniqueId is Amazon's numeric ID, known for unified files only.
 // When reportDate is provided (sp_campaign_performance ingests), maintains
 // campaigns.launch_date as MIN(report_date) seen so far — "earlier date wins".
 // When targetingType is provided (perf rows carry 'Automatic targeting' /
@@ -75,19 +102,19 @@ async function resolveCampaignId(
   campaignCache: Map<string, string>,
   reportDate?: string,
   targetingType?: string,
+  uniqueId?: string,
 ): Promise<string | null> {
   const cacheKey = `${brandId}::${amazonId}`
   if (campaignCache.has(cacheKey)) return campaignCache.get(cacheKey)!
 
-  const { data: existing } = await supabaseAdmin
-    .from('campaigns')
-    .select('id, launch_date, targeting_type')
-    .eq('brand_id', brandId)
-    .eq('campaign_id', amazonId)
-    .maybeSingle()
+  const columns = 'id, launch_date, targeting_type'
+  const existing = uniqueId
+    ? await findByAmazonId('campaigns', columns, ['brand_id', brandId], 'amazon_campaign_id', uniqueId)
+    : await findByName('campaigns', columns, ['brand_id', brandId], 'campaign_id', 'amazon_campaign_id', amazonId)
 
   if (existing) {
-    campaignCache.set(cacheKey, existing.id)
+    const id = existing.id as string
+    campaignCache.set(cacheKey, id)
     const patch: Record<string, string> = {}
     // Update launch_date only when this file's date is strictly earlier than stored.
     if (reportDate) {
@@ -99,10 +126,10 @@ async function resolveCampaignId(
       await supabaseAdmin
         .from('campaigns')
         .update(patch)
-        .eq('id', existing.id)
+        .eq('id', id)
       // Non-throwing: a failure here only means launch_date/targeting_type lag; data is not lost.
     }
-    return existing.id
+    return id
   }
 
   const { data: inserted, error } = await supabaseAdmin
@@ -113,6 +140,7 @@ async function resolveCampaignId(
       campaign_name: name,
       launch_date: reportDate ?? null,
       targeting_type: targetingType ?? null,
+      ...(uniqueId ? { amazon_campaign_id: uniqueId } : {}),
     })
     .select('id')
     .single()
@@ -126,26 +154,24 @@ async function resolveAdGroupId(
   campaignUuid: string,
   amazonId: string,
   name: string,
-  adGroupCache: Map<string, string>
+  adGroupCache: Map<string, string>,
+  uniqueId?: string,
 ): Promise<string | null> {
   const cacheKey = `${campaignUuid}::${amazonId}`
   if (adGroupCache.has(cacheKey)) return adGroupCache.get(cacheKey)!
 
-  const { data: existing } = await supabaseAdmin
-    .from('ad_groups')
-    .select('id')
-    .eq('campaign_id', campaignUuid)
-    .eq('ad_group_id', amazonId)
-    .maybeSingle()
+  const existing = uniqueId
+    ? await findByAmazonId('ad_groups', 'id', ['campaign_id', campaignUuid], 'amazon_ad_group_id', uniqueId)
+    : await findByName('ad_groups', 'id', ['campaign_id', campaignUuid], 'ad_group_id', 'amazon_ad_group_id', amazonId)
 
   if (existing) {
-    adGroupCache.set(cacheKey, existing.id)
-    return existing.id
+    adGroupCache.set(cacheKey, existing.id as string)
+    return existing.id as string
   }
 
   const { data: inserted, error } = await supabaseAdmin
     .from('ad_groups')
-    .insert({ campaign_id: campaignUuid, ad_group_id: amazonId, ad_group_name: name })
+    .insert({ campaign_id: campaignUuid, ad_group_id: amazonId, ad_group_name: name, ...(uniqueId ? { amazon_ad_group_id: uniqueId } : {}) })
     .select('id')
     .single()
 
@@ -208,7 +234,8 @@ const ASIN_TABLES = new Set([
 async function resolveRows(
   mappedRows: Record<string, unknown>[],
   reportType: string,
-  brandId: string
+  brandId: string,
+  ids?: AmazonIds,
 ): Promise<{ resolved: Record<string, unknown>[]; rejected: number }> {
   const campaignCache = new Map<string, string>()
   const adGroupCache = new Map<string, string>()
@@ -231,6 +258,7 @@ async function resolveRows(
         campaignCache,
         row.report_date as string | undefined,
         (row.targeting_type as string | undefined) ?? undefined,
+        ids?.campaigns.get(row._campaign_name as string),
       )
       if (!campaignUuid) { rejected++; continue }
 
@@ -238,7 +266,8 @@ async function resolveRows(
         campaignUuid,
         row._ad_group_amazon_id as string,
         row._ad_group_name as string,
-        adGroupCache
+        adGroupCache,
+        ids?.adGroups.get(row._campaign_name as string)?.get(row._ad_group_name as string),
       )
       if (!adGroupUuid) { rejected++; continue }
 
@@ -253,6 +282,7 @@ async function resolveRows(
         campaignCache,
         row.report_date as string | undefined,
         (row.targeting_type as string | undefined) ?? undefined,
+        ids?.campaigns.get(row._campaign_name as string),
       )
       if (!campaignUuid) { rejected++; continue }
       clean.campaign_id = campaignUuid
@@ -639,7 +669,15 @@ export async function POST(request: Request) {
     }
 
     // 4. Resolve FK references (campaigns, ad_groups, asins)
-    const { resolved, rejected: fkRejected } = await resolveRows(mappedRows, reportType, brandId)
+    // INB-240: first follow renames, using the Amazon IDs a unified file carries.
+    if (unified) {
+      const matched = await reconcileAmazonIds(supabaseAdmin, brandId, unified.ids)
+      if ('error' in matched) {
+        return Response.json({ error: `Upload blocked: ${matched.error} No rows were stored.` }, { status: 400 })
+      }
+      ingestErrors.push(...matched.notes)
+    }
+    const { resolved, rejected: fkRejected } = await resolveRows(mappedRows, reportType, brandId, unified?.ids)
     rowsRejected += fkRejected
 
     // 4b. Drop rows whose required NOT NULL columns are empty BEFORE they reach the
