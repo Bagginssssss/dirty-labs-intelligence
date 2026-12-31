@@ -11,7 +11,7 @@ Agentic PPC manager — not primarily a dashboard. AI agent understands Dirty La
 - Live URL: https://dirty-labs-intelligence.vercel.app
 - GitHub: https://github.com/Bagginssssss/dirty-labs-intelligence
 - Local: /Users/darrenbilbao/dirty-labs-intelligence
-- Current migration: 065
+- Current migration: 066
 
 ## Tech Stack
 - Next.js 16, TypeScript, Tailwind CSS, App Router
@@ -117,10 +117,10 @@ app/
     analyze/route.ts     — POST AI analysis endpoint, all analysis types
     calculate-metrics/route.ts — POST derived metrics calculation
     health/route.ts      — GET health check
-supabase/migrations/     — 63 migration files (001–065; 021–022 never used)
+supabase/migrations/     — 64 migration files (001–066; 021–022 never used)
 ```
 
-## Database Tables (63 migrations)
+## Database Tables (64 migrations)
 - Reference: brands, asins, campaigns, ad_groups
 - Reports: sp_search_term_report, sp_targeting_report, sp_campaign_performance,
            business_report, purchased_product_report, scale_insights_bid_log,
