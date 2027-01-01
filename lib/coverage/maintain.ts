@@ -111,6 +111,16 @@ export async function upsertCoverageForUpload(args: {
 
   if (coverageRows.length === 0) return
 
+  // Reloading the first days of a week must not hide the later days that are already stored.
+  const stored = await supabaseAdmin.from('report_coverage').select('period_start, data_through')
+    .eq('report_key', reportKey).in('period_start', coverageRows.map(r => r.period_start))
+  if (stored.error) throw new Error(`report_coverage read failed for ${reportKey}: ${stored.error.message}`)
+  const through = new Map((stored.data ?? []).map(r => [r.period_start as string, r.data_through as string | null]))
+  for (const row of coverageRows) {
+    const known = through.get(row.period_start)
+    if (known && known > row.data_through && known <= row.period_end) row.data_through = known
+  }
+
   const { error } = await supabaseAdmin
     .from('report_coverage')
     .upsert(coverageRows, { onConflict: 'report_key,period_start' })

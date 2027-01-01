@@ -38,12 +38,22 @@ const AD_GROUP: Level = {
 
 const PAGE = 1000
 
+// A first upload records hundreds of IDs one by one, and one dropped connection used to stop the whole
+// file. Reads and updates by row ID are safe to repeat. Errors the database itself returns are not retried.
+async function withRetry<T extends { error: { message: string } | null }>(send: () => PromiseLike<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    const result = await send()
+    if (!result.error?.message.includes('fetch failed') || attempt === 4) return result
+    await new Promise(resolve => setTimeout(resolve, 250 * 2 ** (attempt - 1)))
+  }
+}
+
 async function readStored(db: SupabaseClient, level: Level, parentId: string): Promise<Stored[]> {
   const out: Stored[] = []
   for (let from = 0; ; from += PAGE) {
-    const { data, error } = await db.from(level.table)
+    const { data, error } = await withRetry(() => db.from(level.table)
       .select(`id, ${level.key}, ${level.amazonColumn}, previous_names`)
-      .eq(level.parent, parentId).order('id').range(from, from + PAGE - 1)
+      .eq(level.parent, parentId).order('id').range(from, from + PAGE - 1))
     if (error) throw new Error(`could not read ${level.table} to match Amazon IDs: ${error.message}`)
     const rows = (data ?? []) as unknown as Record<string, unknown>[]
     out.push(...rows.map(r => ({
@@ -58,7 +68,7 @@ async function readStored(db: SupabaseClient, level: Level, parentId: string): P
 
 async function holdsResults(db: SupabaseClient, level: Level, id: string): Promise<boolean> {
   for (const table of level.resultTables) {
-    const { data, error } = await db.from(table).select('id').eq(level.key, id).limit(1)
+    const { data, error } = await withRetry(() => db.from(table).select('id').eq(level.key, id).limit(1))
     if (error) throw new Error(`could not check ${table} for ${level.label} results: ${error.message}`)
     if (data && data.length > 0) return true
   }
@@ -112,7 +122,7 @@ export async function reconcileAmazonIds(
   const notes: string[] = []
   for (const { level, changes } of plans) {
     for (const { id, from, patch } of changes) {
-      const { error } = await db.from(level.table).update(patch).eq('id', id)
+      const { error } = await withRetry(() => db.from(level.table).update(patch).eq('id', id))
       if (error) throw new Error(`could not update ${level.label} "${from}": ${error.message}`)
       if (patch[level.key]) notes.push(`[info] Amazon renamed the ${level.label} "${from}" to "${patch[level.key]}". Its history was kept together.`)
     }

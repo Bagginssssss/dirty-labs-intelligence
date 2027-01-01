@@ -12,6 +12,7 @@ const BRAND = '47a96175-ed58-4104-a2ff-c925d6143309'
 // ── HTTP Supabase double: capture report_coverage upserts; toggle it to 500 ──────
 const coverageUpserts: { onConflict: string | null; rows: Record<string, unknown>[] }[] = []
 let failCoverage = false
+let storedCoverage: Record<string, unknown>[] = []
 
 const dbDouble = createServer((req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost')
@@ -23,7 +24,7 @@ const dbDouble = createServer((req, res) => {
   }
   if (req.method === 'GET') {
     if (wantsObject) return send(406, { code: 'PGRST116', message: 'zero rows' })
-    return send(200, [])
+    return send(200, url.pathname.endsWith('/rest/v1/report_coverage') ? storedCoverage : [])
   }
   let raw = ''
   req.on('data', c => { raw += c })
@@ -179,4 +180,18 @@ test('guard: a known report_type (keyword-rank) with an unregistered ASIN → NU
   assert.match(String(json.error), /scale_insights_keyword_rank/)  // names the report_type
   assert.match(String(json.error), /report_key/)                   // explains the null-key block
   assert.equal(coverageUpserts.length, 0, 'no coverage written on a blocked upload')
+})
+
+// 2026-12-31: reloading June 13-22 set the week of June 21 back to "through June 22" although June 27 was stored.
+test('maintain: reloading part of a week never moves data_through back', async () => {
+  const { upsertCoverageForUpload } = await import('../lib/coverage/maintain.ts')
+  coverageUpserts.length = 0
+  storedCoverage = [{ period_start: '2026-06-21', data_through: '2026-06-27' }, { period_start: '2026-06-28', data_through: '2026-06-29' }]
+  await upsertCoverageForUpload({
+    reportKey: 'sp_search_term',
+    tableName: 'sp_search_term_report',
+    rows: [{ report_date: '2026-06-22' }, { report_date: '2026-06-30' }],
+  })
+  storedCoverage = []
+  assert.deepEqual(coverageUpserts[0].rows.map(r => [r.period_start, r.data_through]), [['2026-06-21', '2026-06-27'], ['2026-06-28', '2026-06-30']])
 })

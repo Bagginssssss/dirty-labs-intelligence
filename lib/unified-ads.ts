@@ -283,14 +283,17 @@ export function adaptUnifiedAdsFile(headers: string[], rows: RawRow[]): UnifiedA
     if (isSP && kind === 'targeting' && row.cpc === '') row.cpc = '0'
   }
 
-  const skippedSpend = allRows.filter(get => kind === 'search term' && !hasRealTerm(get))
-    .reduce((sum, get) => sum + (parseNumeric(get('Total cost')) ?? 0), 0)
+  const skipped = kind === 'search term' ? allRows.filter(get => !hasRealTerm(get)) : []
+  const [spend, clicks, sales] = ['Total cost', 'Clicks', 'Sales']
+    .map(header => skipped.reduce((sum, get) => sum + (parseNumeric(get(header)) ?? 0), 0))
   return {
     ...TARGETS[kind],
     ...(isSB && kind !== 'campaign' ? { hint: 'SB' } : {}),
     ids,
     rows: adapted,
-    ...(skippedSpend > 0 ? { notes: [`[info] Left out rows where Amazon gives no search term ($${skippedSpend.toFixed(2)} spend).`] } : {}),
+    ...(spend > 0 || clicks > 0 || sales > 0
+      ? { notes: [`[info] Left out rows where Amazon gives no search term ($${spend.toFixed(2)} spend, ${clicks} clicks, $${sales.toFixed(2)} sales).`] }
+      : {}),
   }
 }
 

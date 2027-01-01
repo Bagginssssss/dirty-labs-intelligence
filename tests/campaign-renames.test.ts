@@ -12,6 +12,7 @@ let tables: Record<string, Row[]> = {}
 let factWrites = 0
 let nextId = 1
 let failReads = ''
+let dropPatches = 0   // connections to drop while IDs are being recorded
 const parse = (raw: string) => raw.slice(1, -1).split(',').map(s => s.replace(/^"|"$/g, ''))
 const matches = (row: Row, params: URLSearchParams) => [...params].every(([k, v]) => {
   if (['select', 'order', 'limit', 'offset', 'on_conflict', 'columns'].includes(k)) return true
@@ -37,6 +38,7 @@ const db = createServer((req, res) => {
       if (!single) return send(200, page)
       return page.length === 1 ? send(200, page[0]) : send(406, { code: 'PGRST116', message: 'not one row', details: `${page.length} rows` })
     }
+    if (req.method === 'PATCH' && dropPatches > 0) { dropPatches--; req.socket.destroy(); return }
     if (req.method === 'PATCH') { hit.forEach(r => Object.assign(r, JSON.parse(raw))); return send(200, []) }
     if (table.startsWith('rpc/')) return send(200, [])
     const added = [JSON.parse(raw || '[]')].flat().map((r: Row) => ({ id: `id-${nextId++}`, ...r }))
@@ -59,15 +61,16 @@ const campaign = (over: Row = {}): Row =>
   ({ id: 'camp-1', brand_id: BRAND, campaign_id: OLD, campaign_name: OLD, amazon_campaign_id: ID, previous_names: [], ...over })
 const adGroup = (over: Row = {}): Row =>
   ({ id: 'ag-1', campaign_id: 'camp-1', ad_group_id: 'AG old', ad_group_name: 'AG old', amazon_ad_group_id: '998877', previous_names: [], ...over })
-beforeEach(() => { tables = {}; factWrites = 0; failReads = '' })
+beforeEach(() => { tables = {}; factWrites = 0; failReads = ''; dropPatches = 0 })
 
-async function upload(rows: Record<string, string>[]) {
+async function upload(rows: Record<string, string>[], form: Record<string, string> = {}) {
   const headers = Object.keys(rows[0])
   const cell = (v: string) => `"${v.replaceAll('"', '""')}"`
   const csv = [headers.map(cell).join(','), ...rows.map(r => headers.map(h => cell(r[h])).join(','))].join('\n')
   const body = new FormData()
   body.append('file', new File([csv], 'f.csv', { type: 'text/csv' }))
   body.append('brand_id', BRAND)
+  for (const [k, v] of Object.entries(form)) body.append(k, v)
   const res = await POST(new Request('http://localhost/api/ingest', { method: 'POST', body }))
   return { status: res.status, json: await res.json() as Row }
 }
@@ -165,4 +168,42 @@ test('nothing is stored when the campaign list cannot be read', async () => {
   const { status } = await upload([unified()])
   assert.ok(status >= 400)
   assert.equal(factWrites, 0)
+})
+
+// ── Follow-up from the first real unified uploads (2026-12-31) ─────────────────────────────────
+
+test('a dropped connection while recording an ID is retried, and the file is stored', async () => {
+  tables.campaigns = [campaign({ campaign_id: NEW, campaign_name: NEW, amazon_campaign_id: null })]
+  dropPatches = 2
+  const { status, json } = await upload([unified()])
+  assert.equal(status, 200, JSON.stringify(json))
+  assert.equal(tables.campaigns[0].amazon_campaign_id, ID)
+  assert.equal(factWrites, 1)
+})
+
+test('a connection that stays down still stops the file before any row is stored', async () => {
+  tables.campaigns = [campaign({ campaign_id: NEW, campaign_name: NEW, amazon_campaign_id: null })]
+  dropPatches = 100
+  const { status } = await upload([unified()])
+  assert.equal(status, 500)
+  assert.equal(factWrites, 0)
+})
+
+test('ad reports are logged and recalculated for the dates in the file, not leftover form dates', async () => {
+  tables.campaigns = [campaign()]
+  const { json } = await upload([unified(), unified({ Date: '2026-12-11' })], { date_range_start: '2026-02-01', date_range_end: '2026-02-28' })
+  assert.deepEqual(json.recalc_window, { start: '2026-12-10', end: '2026-12-11' })
+  const [log] = tables.report_ingestion_log
+  assert.deepEqual([log.date_range_start, log.date_range_end], ['2026-12-10', '2026-12-11'])
+  assert.match(JSON.stringify(json.parse_errors), /\[info\].*2026-02-01/)
+})
+
+test('the note on rows without a search term also gives their clicks and sales', async () => {
+  tables.campaigns = [campaign()]
+  tables.ad_groups = [adGroup()]
+  const { json } = await upload([
+    targeting({ 'Search term': 'dish soap' }),
+    targeting({ 'Search term': '', 'Clicks': '1355', 'Total cost': '134.7', 'Sales': '16669.25' }),
+  ])
+  assert.match(JSON.stringify(json.parse_errors), /\$134\.70 spend, 1355 clicks, \$16669\.25 sales/)
 })

@@ -30,6 +30,9 @@ import { snapshotNameOverlap, SMARTSCOUT_SNAPSHOT_OVERLAP_MIN } from '@/lib/smar
 
 const BATCH_SIZE = 500
 
+// Every row of these reports carries its own day, so the form's dates never describe them better than the file.
+const DAILY_AD_TABLES = new Set(['sp_campaign_performance', 'sp_targeting_report', 'sp_search_term_report', 'purchased_product_report'])
+
 // INB-206 — stored non-null S&S balances for `skus` in windows strictly before `beforeEnd`, newest
 // first per SKU. ONE read (paged past the 1000-row PostgREST cap): PostgREST cannot express
 // DISTINCT ON, and an RPC would need a migration, so this returns every earlier non-null row for the
@@ -738,6 +741,14 @@ export async function POST(request: Request) {
       const granularity = registryEntry?.granularity ?? 'daily'
       actualDateStart = periodStart(allDates[0], granularity)
       actualDateEnd   = allDates[allDates.length - 1]
+      // Leftover form dates logged June and November files as February and recalculated February (2026-12-31).
+      if (DAILY_AD_TABLES.has(tableName)) {
+        if ((dateRangeStart && dateRangeStart !== actualDateStart) || (dateRangeEnd && dateRangeEnd !== actualDateEnd)) {
+          ingestErrors.push(`[info] Used the dates in the file (${actualDateStart} to ${actualDateEnd}), not the dates in the form (${dateRangeStart || 'blank'} to ${dateRangeEnd || 'blank'}).`)
+        }
+        dateRangeStart = actualDateStart
+        dateRangeEnd = actualDateEnd
+      }
     }
 
     // 5. Insert in batches of 500 — never truncates.
